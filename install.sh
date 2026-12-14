@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UI_MODE="auto"
 TARGET_USER="${SUDO_USER:-$(id -un)}"
 TIMEOUT_SEC=300
+INSTALL_DEPS=1
 
 usage() {
   cat <<'EOF'
@@ -15,6 +16,7 @@ Opciones:
   --ui auto|gtk|qt|pinentry   Interfaz gráfica del diálogo de PIN (default: auto).
   --user <usuario>            Usuario al que se le habilitará root-lease (default: actual).
   --timeout <segundos>        Timeout del diálogo de PIN en segundos (default: 300).
+  --no-deps                   No instalar dependencias automáticamente.
   -h, --help                  Muestra esta ayuda.
 EOF
 }
@@ -32,6 +34,10 @@ while [ "$#" -gt 0 ]; do
     --timeout)
       TIMEOUT_SEC="${2:-}"
       shift 2
+      ;;
+    --no-deps)
+      INSTALL_DEPS=0
+      shift
       ;;
     -h|--help)
       usage
@@ -60,26 +66,168 @@ if ! [[ "$TIMEOUT_SEC" =~ ^[0-9]+$ ]] || [ "$TIMEOUT_SEC" -lt 15 ] || [ "$TIMEOU
   exit 2
 fi
 
-# Verify prerequisites
+case "$UI_MODE" in
+  auto|gtk|qt|pinentry) ;;
+  *)
+    echo "Error: --ui inválido '$UI_MODE' (usa auto|gtk|qt|pinentry)." >&2
+    exit 2
+    ;;
+esac
+
+# Verify core OS requirements (Linux + systemd + tmpfs /run)
 if [ "$(stat -f -c '%T' /run)" != "tmpfs" ]; then
   echo "Error: /run no es tmpfs. root-lease requiere /run en RAM." >&2
   exit 1
 fi
 
-for req in python3 systemctl systemd-run systemd-analyze; do
+for req in systemctl systemd-run systemd-analyze; do
   if ! command -v "$req" >/dev/null 2>&1; then
-    echo "Error: falta el requisito '$req'." >&2
+    echo "Error: falta '$req' (root-lease requiere systemd)." >&2
     exit 1
   fi
 done
 
+detect_pkg_mgr() {
+  if command -v pacman >/dev/null 2>&1; then
+    echo "pacman"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "zypper"
+  else
+    echo "unknown"
+  fi
+}
+
+install_pkgs() {
+  local mgr="$1"
+  shift
+  [ "$#" -eq 0 ] && return 0
+
+  echo "Instalando dependencias con ${mgr}: $*"
+  case "$mgr" in
+    pacman)
+      sudo pacman -S --needed --noconfirm "$@"
+      ;;
+    apt)
+      sudo apt-get update -qq
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+      ;;
+    dnf)
+      sudo dnf install -y "$@"
+      ;;
+    zypper)
+      sudo zypper --non-interactive install "$@"
+      ;;
+    *)
+      echo "No se reconoció el gestor de paquetes; instala manualmente: $*" >&2
+      return 1
+      ;;
+  esac
+}
+
 has_gtk4_adw() {
-  python3 -c 'import gi; gi.require_version("Gtk","4.0"); gi.require_version("Adw","1"); from gi.repository import Gtk, Adw' 2>/dev/null
+  command -v python3 >/dev/null 2>&1 && \
+    python3 -c 'import gi; gi.require_version("Gtk","4.0"); gi.require_version("Adw","1"); from gi.repository import Gtk, Adw' 2>/dev/null
 }
 
 has_pyqt6() {
-  python3 -c 'import PyQt6.QtWidgets' 2>/dev/null
+  command -v python3 >/dev/null 2>&1 && \
+    python3 -c 'import PyQt6.QtWidgets' 2>/dev/null
 }
+
+has_pinentry() {
+  for b in pinentry-qt pinentry-gnome3 pinentry-gtk-2 pinentry-gtk pinentry; do
+    command -v "$b" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+resolve_dependencies() {
+  local mgr
+  mgr="$(detect_pkg_mgr)"
+  local pkgs=()
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    case "$mgr" in
+      pacman) pkgs+=(python) ;;
+      apt|dnf|zypper) pkgs+=(python3) ;;
+    esac
+  fi
+
+  if ! command -v notify-send >/dev/null 2>&1; then
+    case "$mgr" in
+      pacman|dnf) pkgs+=(libnotify) ;;
+      apt) pkgs+=(libnotify-bin) ;;
+      zypper) pkgs+=(libnotify-tools) ;;
+    esac
+  fi
+
+  local need_ui=""
+  case "$UI_MODE" in
+    auto)
+      if ! has_gtk4_adw && ! has_pyqt6; then
+        need_ui="gtk"
+      fi
+      ;;
+    gtk)
+      has_gtk4_adw || need_ui="gtk"
+      ;;
+    qt)
+      has_pyqt6 || need_ui="qt"
+      ;;
+    pinentry)
+      has_pinentry || need_ui="pinentry"
+      ;;
+  esac
+
+  case "$need_ui" in
+    gtk)
+      case "$mgr" in
+        pacman) pkgs+=(python-gobject gtk4 libadwaita) ;;
+        apt) pkgs+=(python3-gi gir1.2-gtk-4.0 gir1.2-adw-1) ;;
+        dnf) pkgs+=(python3-gobject gtk4 libadwaita) ;;
+        zypper) pkgs+=(python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1) ;;
+      esac
+      ;;
+    qt)
+      case "$mgr" in
+        pacman) pkgs+=(python-pyqt6) ;;
+        apt|dnf) pkgs+=(python3-pyqt6) ;;
+        zypper) pkgs+=(python3-qt6) ;;
+      esac
+      ;;
+    pinentry)
+      case "$mgr" in
+        pacman) pkgs+=(pinentry) ;;
+        apt) pkgs+=(pinentry-gnome3) ;;
+        dnf|zypper) pkgs+=(pinentry-qt) ;;
+      esac
+      ;;
+  esac
+
+  if [ "${#pkgs[@]}" -gt 0 ]; then
+    if [ "$INSTALL_DEPS" -eq 0 ]; then
+      echo "Aviso: faltan dependencias (${pkgs[*]}), omitidas por --no-deps." >&2
+    elif [ "$mgr" = "unknown" ]; then
+      echo "Aviso: gestor de paquetes no soportado automáticamente. Instala Python 3 + GTK4/Libadwaita (o PyQt6)." >&2
+    else
+      install_pkgs "$mgr" "${pkgs[@]}"
+    fi
+  fi
+}
+
+# Ask sudo password once upfront so dependency install + setup don't prompt twice
+sudo -v
+
+resolve_dependencies
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: falta 'python3' y no se pudo instalar automáticamente." >&2
+  exit 1
+fi
 
 SELECTED_UI="$UI_MODE"
 if [ "$SELECTED_UI" = "auto" ]; then
@@ -110,10 +258,6 @@ case "$SELECTED_UI" in
   pinentry)
     PROMPT_SRC=""
     echo "Aviso: usando fallback pinentry (sin diálogo GTK4/PyQt6)."
-    ;;
-  *)
-    echo "Error: --ui inválido '$UI_MODE' (usa auto|gtk|qt|pinentry)." >&2
-    exit 2
     ;;
 esac
 

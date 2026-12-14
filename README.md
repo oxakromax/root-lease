@@ -23,21 +23,15 @@ Pensado para darle a agentes de IA (Claude Code, Antigravity, Codex, etc.) o scr
 - **Duración acotada:** entre `10s` y `8h` (máximo fijo en el helper).
 - **Regla `sudoers` mínima:** solo permite `NOPASSWD` sobre `/usr/local/sbin/root-lease-grant`, que exige el PIN antes de otorgar cualquier lease.
 
-## Requisitos
+## Requisitos y dependencias
 
 - Linux con `systemd`, `sudo` y `/run` montado en `tmpfs`.
-- Python 3.10+.
-- Para el diálogo gráfico moderno (al menos uno):
-  - **GTK4 + Libadwaita** (recomendado):
-    - Arch / EndeavourOS: `sudo pacman -S python-gobject gtk4 libadwaita`
-    - Debian / Ubuntu: `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
-    - Fedora: `sudo dnf install python3-gobject gtk4 libadwaita`
-  - **PyQt6** (alternativa con `--ui qt`):
-    - Arch / EndeavourOS: `sudo pacman -S python-pyqt6`
-    - Debian / Ubuntu: `sudo apt install python3-pyqt6`
-    - Fedora: `sudo dnf install python3-pyqt6`
-  - Sin ninguno de los anteriores, usa automáticamente `pinentry` si está instalado.
-- Opcional: `notify-send` (`libnotify`) para notificaciones de escritorio.
+- **`./install.sh` instala automáticamente las dependencias que falten** (Python 3, `notify-send` y **GTK4 + Libadwaita** —o **PyQt6** si usas `--ui qt`—) detectando el gestor de paquetes de tu distro:
+  - **Arch / EndeavourOS / Manjaro** (`pacman`)
+  - **Ubuntu / Debian / Mint / Pop!_OS** (`apt`)
+  - **Fedora / RHEL** (`dnf`)
+  - **openSUSE** (`zypper`)
+- Si prefieres instalar las dependencias por tu cuenta, pasa `--no-deps`. Sin GTK4 ni PyQt6, usa automáticamente `pinentry` como respaldo.
 
 ## Instalación
 
@@ -50,9 +44,10 @@ cd root-lease
 Opciones útiles del instalador:
 
 ```bash
-./install.sh --ui gtk          # fuerza GTK4 + Libadwaita
-./install.sh --ui qt           # usa el diálogo en PyQt6
+./install.sh --ui gtk          # fuerza GTK4 + Libadwaita (instala si falta)
+./install.sh --ui qt           # usa el diálogo en PyQt6 (instala si falta)
 ./install.sh --timeout 180     # cambia el timeout del diálogo (default: 300s)
+./install.sh --no-deps         # omite la instalación automática de paquetes
 ```
 
 ## Uso
