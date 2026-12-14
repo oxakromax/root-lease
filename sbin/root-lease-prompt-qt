@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""
+Modern dark PyQt6 PIN prompt for root-lease (alternative to the GTK4/Libadwaita UI).
+Installed at /usr/local/sbin/root-lease-prompt (0755 root:root) when installed with --ui qt.
+Outputs the entered PIN to stdout and exits 0 on approval; exits 1 on cancel/timeout.
+"""
+
+import argparse
+import sys
+
+from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+)
+
+
+def fmt_mmss(sec: int) -> str:
+    m, s = divmod(max(0, sec), 60)
+    return f"{m}:{s:02d}"
+
+
+def make_shield_pixmap(size: int = 44, dpr: float = 2.0) -> QPixmap:
+    px = int(size * dpr)
+    pm = QPixmap(px, px)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0.0, QColor("#a584f3"))
+    grad.setColorAt(1.0, QColor("#7450cc"))
+    p.setBrush(grad)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(QRectF(0, 0, size, size), 12, 12)
+
+    cx = size / 2.0
+    shield = QPainterPath()
+    shield.moveTo(cx, size * 0.20)
+    shield.lineTo(size * 0.74, size * 0.30)
+    shield.lineTo(size * 0.74, size * 0.50)
+    shield.cubicTo(size * 0.74, size * 0.67, size * 0.61, size * 0.76, cx, size * 0.82)
+    shield.cubicTo(size * 0.39, size * 0.76, size * 0.26, size * 0.67, size * 0.26, size * 0.50)
+    shield.lineTo(size * 0.26, size * 0.30)
+    shield.closeSubpath()
+
+    p.setBrush(QColor(255, 255, 255, 36))
+    p.setPen(QPen(QColor("#ffffff"), 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.drawPath(shield)
+
+    p.setBrush(QColor("#ffffff"))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(QRectF(cx - 2.4, size * 0.43, 4.8, 4.8))
+    p.drawRoundedRect(QRectF(cx - 1.3, size * 0.52, 2.6, size * 0.12), 1.2, 1.2)
+
+    p.end()
+    return pm
+
+
+def make_eye_icon(visible: bool, dpr: float = 2.0) -> QIcon:
+    size = 18
+    px = int(size * dpr)
+    pm = QPixmap(px, px)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor("#a1a9b1"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    eye = QPainterPath()
+    eye.moveTo(2.0, 9.0)
+    eye.quadTo(9.0, 3.0, 16.0, 9.0)
+    eye.quadTo(9.0, 15.0, 2.0, 9.0)
+    p.drawPath(eye)
+
+    p.setBrush(QColor("#a1a9b1"))
+    p.drawEllipse(QRectF(6.8, 6.8, 4.4, 4.4))
+
+    if visible:
+        p.setPen(QPen(QColor("#d1c7f2"), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(3, 15, 15, 3)
+
+    p.end()
+    return QIcon(pm)
+
+
+class RootLeaseDialog(QDialog):
+    def __init__(self, duration: str, caller: str, error_msg: str | None, timeout_sec: int) -> None:
+        super().__init__()
+        self.pin_value: str | None = None
+        self.remaining = timeout_sec
+        self._drag_pos: QPoint | None = None
+
+        self.setWindowTitle("Acceso root temporal")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Dialog
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(456)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 18, 18, 18)
+
+        card = QFrame()
+        card.setObjectName("Card")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QColor(0, 0, 0, 145))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
+
+        root = QVBoxLayout(card)
+        root.setContentsMargins(22, 20, 22, 20)
+        root.setSpacing(16)
+
+        header = QHBoxLayout()
+        header.setSpacing(13)
+
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(make_shield_pixmap(44))
+        icon_lbl.setFixedSize(44, 44)
+        header.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title_lbl = QLabel("Acceso root temporal")
+        title_lbl.setObjectName("Title")
+        sub_lbl = QLabel("Solo en RAM (/run/root-lease) · se borra al vencer o apagar")
+        sub_lbl.setObjectName("Subtitle")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(sub_lbl)
+        header.addLayout(title_col, 1)
+
+        close_btn = QToolButton()
+        close_btn.setObjectName("CloseBtn")
+        close_btn.setText("✕")
+        close_btn.setFixedSize(26, 26)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.clicked.connect(self.reject)
+        header.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        root.addLayout(header)
+
+        meta = QFrame()
+        meta.setObjectName("MetaCard")
+        meta_lay = QVBoxLayout(meta)
+        meta_lay.setContentsMargins(14, 11, 14, 11)
+        meta_lay.setSpacing(8)
+
+        row_dur = QHBoxLayout()
+        k_dur = QLabel("Duración")
+        k_dur.setObjectName("MetaKey")
+        v_dur = QLabel(duration)
+        v_dur.setObjectName("DurationPill")
+        row_dur.addWidget(k_dur)
+        row_dur.addStretch(1)
+        row_dur.addWidget(v_dur)
+        meta_lay.addLayout(row_dur)
+
+        div = QFrame()
+        div.setObjectName("Divider")
+        div.setFixedHeight(1)
+        meta_lay.addWidget(div)
+
+        row_caller = QHBoxLayout()
+        row_caller.setSpacing(12)
+        k_caller = QLabel("Solicitado por")
+        k_caller.setObjectName("MetaKey")
+        caller_clean = caller if len(caller) <= 38 else caller[:35] + "…"
+        v_caller = QLabel(caller_clean)
+        v_caller.setObjectName("MetaVal")
+        v_caller.setToolTip(caller)
+        v_caller.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        row_caller.addWidget(k_caller)
+        row_caller.addStretch(1)
+        row_caller.addWidget(v_caller)
+        meta_lay.addLayout(row_caller)
+
+        root.addWidget(meta)
+
+        pin_block = QVBoxLayout()
+        pin_block.setSpacing(7)
+
+        pin_lbl = QLabel("PIN de aprobación")
+        pin_lbl.setObjectName("FieldLabel")
+        pin_block.addWidget(pin_lbl)
+
+        input_wrap = QFrame()
+        input_wrap.setObjectName("InputWrap")
+        input_lay = QHBoxLayout(input_wrap)
+        input_lay.setContentsMargins(12, 0, 8, 0)
+        input_lay.setSpacing(6)
+
+        self.pin_edit = QLineEdit()
+        self.pin_edit.setObjectName("PinEdit")
+        self.pin_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pin_edit.setPlaceholderText("Ingresa tu PIN…")
+        self.pin_edit.setMinimumHeight(40)
+        self.pin_edit.textChanged.connect(self._on_text_changed)
+        self.pin_edit.returnPressed.connect(self._on_approve)
+        input_lay.addWidget(self.pin_edit, 1)
+
+        self._show_pin = False
+        self.eye_btn = QToolButton()
+        self.eye_btn.setObjectName("EyeBtn")
+        self.eye_btn.setIcon(make_eye_icon(False))
+        self.eye_btn.setFixedSize(28, 28)
+        self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.eye_btn.setToolTip("Mostrar / ocultar PIN")
+        self.eye_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.eye_btn.clicked.connect(self._toggle_eye)
+        input_lay.addWidget(self.eye_btn)
+
+        pin_block.addWidget(input_wrap)
+
+        if error_msg:
+            err = QLabel(error_msg)
+            err.setObjectName("ErrorPill")
+            err.setWordWrap(True)
+            pin_block.addWidget(err)
+
+        root.addLayout(pin_block)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+
+        self.timer_lbl = QLabel(f"Cierra en {fmt_mmss(self.remaining)}")
+        self.timer_lbl.setObjectName("TimerLbl")
+        footer.addWidget(self.timer_lbl)
+        footer.addStretch(1)
+
+        cancel_btn = QPushButton("Cancelar")
+        cancel_btn.setObjectName("CancelBtn")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(cancel_btn)
+
+        self.ok_btn = QPushButton("Aprobar")
+        self.ok_btn.setObjectName("OkBtn")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.setEnabled(False)
+        self.ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ok_btn.clicked.connect(self._on_approve)
+        footer.addWidget(self.ok_btn)
+
+        root.addLayout(footer)
+        self._apply_styles()
+
+        self._tick = QTimer(self)
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(self._on_tick)
+        self._tick.start()
+
+        QTimer.singleShot(30, self._focus_input)
+
+    def _focus_input(self) -> None:
+        self.activateWindow()
+        self.raise_()
+        self.pin_edit.setFocus()
+
+    def _apply_styles(self) -> None:
+        self.setStyleSheet(
+            """
+            QFrame#Card {
+                background-color: #202326;
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                border-radius: 16px;
+            }
+            QLabel#Title { color: #f3f5f7; font-size: 16px; font-weight: 600; }
+            QLabel#Subtitle { color: #9ba3ac; font-size: 11.5px; }
+            QToolButton#CloseBtn {
+                background: transparent; color: #8b949e; border: none; border-radius: 6px; font-size: 13px;
+            }
+            QToolButton#CloseBtn:hover { background: rgba(255, 255, 255, 0.08); color: #f3f5f7; }
+            QFrame#MetaCard {
+                background-color: #282c31; border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 11px;
+            }
+            QFrame#Divider { background-color: rgba(255, 255, 255, 0.06); }
+            QLabel#MetaKey { color: #9ba3ac; font-size: 12.5px; }
+            QLabel#MetaVal {
+                color: #e4e8ec; font-size: 12.5px;
+                font-family: "JetBrains Mono", "Hack", "Noto Sans Mono", monospace;
+            }
+            QLabel#DurationPill {
+                background-color: rgba(146, 110, 228, 0.22); color: #d6c9f7;
+                border: 1px solid rgba(146, 110, 228, 0.45); border-radius: 9px;
+                padding: 2px 10px; font-size: 12.5px; font-weight: 600;
+            }
+            QLabel#FieldLabel { color: #cfd5dc; font-size: 12.5px; font-weight: 500; }
+            QFrame#InputWrap {
+                background-color: #171a1d; border: 1.5px solid rgba(146, 110, 228, 0.55); border-radius: 10px;
+            }
+            QLineEdit#PinEdit {
+                background: transparent; border: none; color: #f5f7fa;
+                font-size: 15px; letter-spacing: 3px; selection-background-color: #926ee4;
+            }
+            QToolButton#EyeBtn { background: transparent; border: none; border-radius: 6px; }
+            QToolButton#EyeBtn:hover { background: rgba(255, 255, 255, 0.08); }
+            QLabel#ErrorPill {
+                background-color: rgba(218, 68, 83, 0.16); color: #f5939c;
+                border: 1px solid rgba(218, 68, 83, 0.40); border-radius: 8px;
+                padding: 7px 11px; font-size: 12px;
+            }
+            QLabel#TimerLbl { color: #7d8690; font-size: 11.5px; }
+            QPushButton#CancelBtn {
+                background-color: #2c3137; color: #d8dee4;
+                border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 9px;
+                padding: 8px 16px; font-size: 13px; font-weight: 500;
+            }
+            QPushButton#CancelBtn:hover { background-color: #363c44; }
+            QPushButton#OkBtn {
+                background-color: #926ee4; color: #ffffff; border: none;
+                border-radius: 9px; padding: 8px 20px; font-size: 13px; font-weight: 600;
+            }
+            QPushButton#OkBtn:hover { background-color: #a382ee; }
+            QPushButton#OkBtn:pressed { background-color: #7f5bd4; }
+            QPushButton#OkBtn:disabled {
+                background-color: rgba(146, 110, 228, 0.35); color: rgba(255, 255, 255, 0.45);
+            }
+            """
+        )
+
+    def _on_text_changed(self, text: str) -> None:
+        self.ok_btn.setEnabled(len(text) > 0)
+
+    def _toggle_eye(self) -> None:
+        self._show_pin = not self._show_pin
+        self.pin_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if self._show_pin else QLineEdit.EchoMode.Password
+        )
+        self.eye_btn.setIcon(make_eye_icon(self._show_pin))
+
+    def _on_approve(self) -> None:
+        text = self.pin_edit.text()
+        if not text:
+            return
+        self.pin_value = text
+        self.accept()
+
+    def _on_tick(self) -> None:
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self._tick.stop()
+            self.reject()
+            return
+        self.timer_lbl.setText(f"Cierra en {fmt_mmss(self.remaining)}")
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--duration", required=True)
+    parser.add_argument("--caller", default="sesión local")
+    parser.add_argument("--error", default=None)
+    parser.add_argument("--timeout", type=int, default=300)
+    args = parser.parse_args()
+
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName("root-lease")
+    app.setFont(QFont("Noto Sans", 10))
+
+    dlg = RootLeaseDialog(
+        duration=args.duration,
+        caller=args.caller,
+        error_msg=args.error,
+        timeout_sec=args.timeout,
+    )
+    if dlg.exec() == QDialog.DialogCode.Accepted and dlg.pin_value is not None:
+        sys.stdout.write(dlg.pin_value + "\n")
+        sys.stdout.flush()
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Temporary, RAM-only sudo lease with graphical PIN approval.
+# Vanishes automatically when the timer expires or if the PC shuts down/reboots.
+
+UNIT_NAME="root-lease-expire"
+GRANT_HELPER="/usr/local/sbin/root-lease-grant"
+SETPIN_HELPER="/usr/local/sbin/root-lease-set-pin"
+DEFAULT_DURATION="30m"
+
+usage() {
+  cat <<'EOF'
+Uso:
+  root-lease [duración]   Abre el diálogo gráfico (PIN) y habilita sudo sin
+                          contraseña por un tiempo finito en RAM (default: 30m).
+                          Ejemplos: root-lease 15m | root-lease 30m | root-lease 1h
+  root-lease status       Muestra si hay un lease activo y cuánto tiempo queda.
+  root-lease off          Revoca el acceso inmediatamente.
+  root-lease set-pin      Cambia el PIN (requiere tu contraseña real de sudo).
+  root-lease unlock       Quita el bloqueo tras 3 PINs fallidos (requiere sudo real).
+  root-lease -h|--help    Muestra esta ayuda.
+EOF
+}
+
+get_expiry_info() {
+  systemctl list-timers --no-legend --no-pager --full "${UNIT_NAME}.timer" 2>/dev/null | awk '{
+    next_time = $2 " " $3 " " $4
+    left = ""
+    for (i = 5; i <= NF; i++) {
+      if ($i == "-" || $i ~ /^[A-Z][a-z]{2}$/ || $i == "n/a") break
+      left = (left ? left " " : "") $i
+    }
+    if (next_time != "") {
+      if (left != "") printf "%s (quedan %s)\n", next_time, left
+      else printf "%s\n", next_time
+    }
+  }'
+}
+
+cmd_status() {
+  if systemctl is-active --quiet "${UNIT_NAME}.timer" 2>/dev/null; then
+    local expiry
+    expiry="$(get_expiry_info || true)"
+    if [ -n "$expiry" ]; then
+      echo "root-lease: ACTIVO — expira ${expiry}"
+    else
+      echo "root-lease: ACTIVO"
+    fi
+    return 0
+  else
+    echo "root-lease: inactivo (sudo requiere contraseña)"
+    return 1
+  fi
+}
+
+main() {
+  local arg="${1:-$DEFAULT_DURATION}"
+  case "$arg" in
+    -h|--help|help)
+      usage
+      ;;
+    status)
+      cmd_status
+      ;;
+    off|revoke|stop)
+      sudo "$GRANT_HELPER" revoke
+      sudo -K 2>/dev/null || true
+      ;;
+    set-pin)
+      sudo -k "$SETPIN_HELPER"
+      ;;
+    unlock)
+      sudo -k "$SETPIN_HELPER" --unlock
+      ;;
+    *)
+      if [ "$#" -gt 1 ]; then
+        echo "Demasiados argumentos." >&2
+        usage >&2
+        exit 2
+      fi
+      exec sudo "$GRANT_HELPER" grant "$arg"
+      ;;
+  esac
+}
+
+main "$@"

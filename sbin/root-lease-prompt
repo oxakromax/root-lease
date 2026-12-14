@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""
+Modern GTK4 + Libadwaita PIN prompt for root-lease.
+Installed at /usr/local/sbin/root-lease-prompt (0755 root:root).
+Run as the target desktop user by root-lease-grant.
+Outputs the entered PIN to stdout and exits 0 on approval; exits 1 on cancel/timeout.
+"""
+
+import argparse
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+CSS = """
+:root {
+    --accent-bg-color: #926ee4;
+    --accent-color: #c2aef6;
+}
+
+window.root-lease-win {
+    background-color: #202326;
+}
+
+.hero-badge {
+    background: linear-gradient(135deg, #a584f3, #7450cc);
+    border-radius: 16px;
+    min-width: 54px;
+    min-height: 54px;
+    color: #ffffff;
+    box-shadow: 0 6px 18px rgba(116, 80, 204, 0.35);
+}
+
+.duration-pill {
+    background-color: rgba(146, 110, 228, 0.22);
+    color: #d6c9f7;
+    border: 1px solid rgba(146, 110, 228, 0.48);
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-weight: 700;
+    font-size: 13px;
+}
+
+.caller-label {
+    font-family: "JetBrains Mono", "Hack", "Noto Sans Mono", monospace;
+    font-size: 12.5px;
+    color: #dfe4ea;
+}
+
+.error-banner {
+    background-color: rgba(218, 68, 83, 0.16);
+    color: #f5939c;
+    border: 1px solid rgba(218, 68, 83, 0.42);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+}
+
+.timer-label {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+"""
+
+
+def fmt_mmss(sec: int) -> str:
+    m, s = divmod(max(0, sec), 60)
+    return f"{m}:{s:02d}"
+
+
+class RootLeaseApp(Adw.Application):
+    def __init__(self, duration: str, caller: str, error_msg: str | None, timeout_sec: int) -> None:
+        super().__init__(
+            application_id="local.rootlease.Prompt",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.duration = duration
+        self.caller = caller
+        self.error_msg = error_msg
+        self.remaining = timeout_sec
+        self.pin_value: str | None = None
+        self.win: Adw.ApplicationWindow | None = None
+        self.pin_row: Adw.PasswordEntryRow | None = None
+        self.ok_btn: Gtk.Button | None = None
+        self.timer_lbl: Gtk.Label | None = None
+        self._timer_id: int | None = None
+
+    def do_activate(self) -> None:
+        style_mgr = Adw.StyleManager.get_default()
+        style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+
+        css_provider = Gtk.CssProvider()
+        css_provider.load_from_string(CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+        win = Adw.ApplicationWindow(application=self)
+        win.set_title("Acceso root temporal")
+        win.set_default_size(430, -1)
+        win.set_resizable(False)
+        win.add_css_class("root-lease-win")
+        self.win = win
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        win.add_controller(key_ctrl)
+
+        toolbar_view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_title(False)
+        header.set_show_end_title_buttons(True)
+        header.add_css_class("flat")
+        toolbar_view.add_top_bar(header)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        content.set_margin_top(2)
+        content.set_margin_bottom(22)
+        content.set_margin_start(22)
+        content.set_margin_end(22)
+
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hero.set_halign(Gtk.Align.CENTER)
+
+        badge = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        badge.set_halign(Gtk.Align.CENTER)
+        badge.set_valign(Gtk.Align.CENTER)
+        badge.add_css_class("hero-badge")
+
+        icon = Gtk.Image.new_from_icon_name("security-high-symbolic")
+        icon.set_pixel_size(28)
+        icon.set_halign(Gtk.Align.CENTER)
+        icon.set_valign(Gtk.Align.CENTER)
+        icon.set_hexpand(True)
+        icon.set_vexpand(True)
+        badge.append(icon)
+        hero.append(badge)
+
+        title = Gtk.Label(label="Acceso root temporal")
+        title.add_css_class("title-2")
+        hero.append(title)
+
+        subtitle = Gtk.Label(label="Solo en RAM (/run/root-lease) · se borra al vencer o apagar")
+        subtitle.add_css_class("dim-label")
+        subtitle.add_css_class("caption")
+        subtitle.set_wrap(True)
+        subtitle.set_justify(Gtk.Justification.CENTER)
+        hero.append(subtitle)
+
+        content.append(hero)
+
+        meta_group = Adw.PreferencesGroup()
+
+        dur_row = Adw.ActionRow(title="Duración")
+        dur_pill = Gtk.Label(label=self.duration)
+        dur_pill.add_css_class("duration-pill")
+        dur_pill.set_valign(Gtk.Align.CENTER)
+        dur_row.add_suffix(dur_pill)
+        meta_group.add(dur_row)
+
+        caller_row = Adw.ActionRow(title="Solicitado por")
+        caller_lbl = Gtk.Label(label=self.caller)
+        caller_lbl.add_css_class("caller-label")
+        caller_lbl.set_valign(Gtk.Align.CENTER)
+        caller_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        caller_lbl.set_max_width_chars(28)
+        caller_lbl.set_tooltip_text(self.caller)
+        caller_row.add_suffix(caller_lbl)
+        meta_group.add(caller_row)
+
+        content.append(meta_group)
+
+        pin_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pin_group = Adw.PreferencesGroup()
+
+        pin_row = Adw.PasswordEntryRow(title="PIN de aprobación")
+        pin_row.connect("changed", self._on_pin_changed)
+        pin_row.connect("entry-activated", self._on_approve)
+        self.pin_row = pin_row
+        pin_group.add(pin_row)
+        pin_box.append(pin_group)
+
+        if self.error_msg:
+            err_lbl = Gtk.Label(label=self.error_msg, xalign=0.0)
+            err_lbl.add_css_class("error-banner")
+            err_lbl.set_wrap(True)
+            pin_box.append(err_lbl)
+
+        content.append(pin_box)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.set_margin_top(4)
+
+        timer_lbl = Gtk.Label(label=f"Cierra en {fmt_mmss(self.remaining)}")
+        timer_lbl.add_css_class("dim-label")
+        timer_lbl.add_css_class("timer-label")
+        timer_lbl.set_valign(Gtk.Align.CENTER)
+        self.timer_lbl = timer_lbl
+        footer.append(timer_lbl)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
+
+        cancel_btn = Gtk.Button(label="Cancelar")
+        cancel_btn.add_css_class("pill")
+        cancel_btn.connect("clicked", self._on_cancel)
+        footer.append(cancel_btn)
+
+        ok_btn = Gtk.Button(label="Aprobar")
+        ok_btn.add_css_class("suggested-action")
+        ok_btn.add_css_class("pill")
+        ok_btn.set_sensitive(False)
+        ok_btn.connect("clicked", self._on_approve)
+        self.ok_btn = ok_btn
+        footer.append(ok_btn)
+
+        content.append(footer)
+
+        toolbar_view.set_content(content)
+        win.set_content(toolbar_view)
+        win.present()
+
+        GLib.idle_add(self._focus_pin)
+        self._timer_id = GLib.timeout_add_seconds(1, self._on_tick)
+
+    def _focus_pin(self) -> bool:
+        if self.pin_row is not None:
+            self.pin_row.grab_focus()
+        return False
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self._on_cancel()
+            return True
+        return False
+
+    def _on_pin_changed(self, row: Adw.PasswordEntryRow) -> None:
+        if self.ok_btn is not None:
+            self.ok_btn.set_sensitive(len(row.get_text()) > 0)
+
+    def _on_approve(self, *_args) -> None:
+        if self.pin_row is None:
+            return
+        text = self.pin_row.get_text()
+        if not text:
+            return
+        self.pin_value = text
+        self._close()
+
+    def _on_cancel(self, *_args) -> None:
+        self.pin_value = None
+        self._close()
+
+    def _on_tick(self) -> bool:
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self.pin_value = None
+            self._close()
+            return False
+        if self.timer_lbl is not None:
+            self.timer_lbl.set_label(f"Cierra en {fmt_mmss(self.remaining)}")
+        return True
+
+    def _close(self) -> None:
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        if self.win is not None:
+            self.win.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--duration", required=True)
+    parser.add_argument("--caller", default="sesión local")
+    parser.add_argument("--error", default=None)
+    parser.add_argument("--timeout", type=int, default=300)
+    args = parser.parse_args()
+
+    app = RootLeaseApp(
+        duration=args.duration,
+        caller=args.caller,
+        error_msg=args.error,
+        timeout_sec=args.timeout,
+    )
+    app.run([])
+    if app.pin_value is not None:
+        sys.stdout.write(app.pin_value + "\n")
+        sys.stdout.flush()
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

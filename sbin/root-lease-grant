@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""
+Root-owned helper for temporary, RAM-only sudo leases with graphical PIN approval.
+Installed at /usr/local/sbin/root-lease-grant (0755 root:root).
+Reads target user configuration from /etc/root-lease/config.json (0644 root:root).
+"""
+
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+CONFIG_PATH = Path("/etc/root-lease/config.json")
+PIN_HASH_PATH = Path("/etc/root-lease/pin.hash")
+LEASE_DIR = Path("/run/root-lease")
+LEASE_FILE = LEASE_DIR / "lease"
+STATE_DIR = Path("/run/root-lease-state")
+FAILLOCK_FILE = STATE_DIR / "faillock.json"
+LOCK_FILE = STATE_DIR / "grant.lock"
+UNIT_NAME = "root-lease-expire"
+
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+PROMPT_BIN = "/usr/local/sbin/root-lease-prompt"
+PINENTRY_TIMEOUT = 300
+
+MAX_FAILS = 3
+LOCKOUT_SECONDS = 900  # 15 minutes
+FAIL_DELAY_SECONDS = 2.0
+MIN_LEASE_SECONDS = 10
+MAX_LEASE_SECONDS = 8 * 3600  # 8 hours
+
+DURATION_RE = re.compile(r"^(\d+(s|sec|m|min|h|hr))+$", re.IGNORECASE)
+
+
+def find_bin(name: str, required: bool = True) -> str | None:
+    path = shutil.which(name, path=SAFE_PATH)
+    if not path and required:
+        sys.exit(f"Error: no se encontró el binario del sistema '{name}'.")
+    return path
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        sys.exit("Error: falta /etc/root-lease/config.json. Ejecuta install.sh primero.")
+    st = CONFIG_PATH.lstat()
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        sys.exit("Error: permisos inseguros en /etc/root-lease/config.json.")
+    data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    username = str(data["user"])
+    pw = pwd.getpwnam(username)
+    return {
+        "user": username,
+        "uid": pw.pw_uid,
+        "gid": pw.pw_gid,
+        "home": pw.pw_dir,
+        "lang": str(data.get("lang") or "C.UTF-8"),
+        "timeout": int(data.get("timeout", PINENTRY_TIMEOUT)),
+    }
+
+
+def ensure_root() -> None:
+    if os.geteuid() != 0:
+        sys.exit("Error: root-lease-grant debe ejecutarse como root.")
+
+
+def ensure_tmpfs_run() -> None:
+    stat_bin = find_bin("stat")
+    assert stat_bin is not None
+    res = subprocess.run(
+        [stat_bin, "-f", "-c", "%T", "/run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if res.stdout.strip() != "tmpfs":
+        sys.exit("Error: /run no es tmpfs; abortando por seguridad.")
+
+
+def ensure_state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(STATE_DIR, 0, 0)
+    os.chmod(STATE_DIR, 0o700)
+
+
+def find_wayland_socket(uid: int) -> str | None:
+    runtime_dir = Path(f"/run/user/{uid}")
+    if not runtime_dir.is_dir():
+        return None
+    candidates = []
+    for entry in sorted(runtime_dir.glob("wayland-*")):
+        if entry.name.endswith(".lock"):
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if st.st_uid == uid and stat.S_ISSOCK(st.st_mode):
+            candidates.append(entry.name)
+    return candidates[0] if candidates else None
+
+
+def find_xauthority(uid: int, home: str) -> str | None:
+    runtime_dir = Path(f"/run/user/{uid}")
+    if runtime_dir.is_dir():
+        for pattern in ("xauth_*", "gdm/Xauthority", ".mutter-Xwaylandauth.*"):
+            for entry in sorted(runtime_dir.glob(pattern)):
+                try:
+                    st = entry.lstat()
+                except OSError:
+                    continue
+                if st.st_uid == uid and stat.S_ISREG(st.st_mode):
+                    return str(entry)
+    home_xauth = Path(home) / ".Xauthority"
+    if home_xauth.is_file():
+        return str(home_xauth)
+    return None
+
+
+def find_x11_display() -> str:
+    x11_dir = Path("/tmp/.X11-unix")
+    if x11_dir.is_dir():
+        for entry in sorted(x11_dir.glob("X*")):
+            num = entry.name[1:]
+            if num.isdigit():
+                return f":{num}"
+    return ":0"
+
+
+def user_gui_env(cfg: dict) -> dict[str, str]:
+    uid = cfg["uid"]
+    env = {
+        "HOME": cfg["home"],
+        "USER": cfg["user"],
+        "LOGNAME": cfg["user"],
+        "PATH": "/usr/bin:/bin",
+        "LANG": cfg["lang"],
+        "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
+        "GDK_BACKEND": "wayland,x11",
+        "QT_QPA_PLATFORM": "wayland;xcb",
+        "DISPLAY": find_x11_display(),
+    }
+    wayland = find_wayland_socket(uid)
+    if wayland:
+        env["WAYLAND_DISPLAY"] = wayland
+    xauth = find_xauthority(uid, cfg["home"])
+    if xauth:
+        env["XAUTHORITY"] = xauth
+    return env
+
+
+def notify_user(cfg: dict, icon: str, title: str, body: str) -> None:
+    notify_bin = find_bin("notify-send", required=False)
+    if not notify_bin:
+        return
+    try:
+        subprocess.run(
+            [notify_bin, "-i", icon, title, body],
+            user=cfg["uid"],
+            group=cfg["gid"],
+            extra_groups=[],
+            env=user_gui_env(cfg),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def describe_caller() -> str:
+    """Walk /proc upward from parent PID to identify what requested root-lease."""
+    skip = {"sudo", "root-lease", "root-lease-grant", "python3"}
+    chain: list[str] = []
+    pid = os.getppid()
+    seen: set[int] = set()
+
+    for _ in range(10):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+            rparen = stat_text.rfind(")")
+            lparen = stat_text.find("(")
+            if lparen == -1 or rparen == -1:
+                break
+            comm = stat_text[lparen + 1 : rparen]
+            rest = stat_text[rparen + 2 :].split()
+            ppid = int(rest[1])
+        except Exception:
+            break
+
+        if comm in {"systemd", "init"}:
+            break
+
+        if comm not in skip:
+            label = comm
+            try:
+                raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+                parts = [p.decode("utf-8", "replace") for p in raw_cmd.split(b"\x00") if p]
+                if parts:
+                    base0 = os.path.basename(parts[0])
+                    if base0 in {"node", "python", "python3", "electron"} and len(parts) > 1:
+                        arg = os.path.basename(parts[1])
+                        if arg and not arg.startswith("-"):
+                            label = f"{base0} ({arg})"
+                    elif base0:
+                        label = base0
+            except Exception:
+                pass
+            if not chain or chain[-1] != label:
+                chain.append(label)
+            if len(chain) >= 3:
+                break
+
+        pid = ppid
+
+    if not chain:
+        return "sesión local"
+    return " ← ".join(chain)
+
+
+def validate_duration(raw: str) -> str:
+    if not DURATION_RE.fullmatch(raw):
+        sys.exit(f"Duración inválida: '{raw}' (usa formatos como 15m, 30m, 1h, 2h, 1h30m)")
+    sa_bin = find_bin("systemd-analyze")
+    assert sa_bin is not None
+    res = subprocess.run(
+        [sa_bin, "timespan", raw],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        sys.exit(f"Duración inválida: '{raw}'")
+    m = re.search(r"^\s*[μu]s:\s*(\d+)\s*$", res.stdout, re.MULTILINE)
+    if not m:
+        sys.exit(f"No se pudo interpretar la duración: '{raw}'")
+    usec = int(m.group(1))
+    min_us = MIN_LEASE_SECONDS * 1_000_000
+    max_us = MAX_LEASE_SECONDS * 1_000_000
+    if usec < min_us or usec > max_us:
+        sys.exit(
+            f"La duración debe estar entre {MIN_LEASE_SECONDS}s y {MAX_LEASE_SECONDS // 3600}h."
+        )
+    return raw
+
+
+def load_faillock() -> dict:
+    if not FAILLOCK_FILE.exists():
+        return {"fails": 0, "locked_until": 0.0}
+    try:
+        data = json.loads(FAILLOCK_FILE.read_text())
+        return {
+            "fails": int(data.get("fails", 0)),
+            "locked_until": float(data.get("locked_until", 0.0)),
+        }
+    except Exception:
+        return {"fails": 0, "locked_until": 0.0}
+
+
+def save_faillock(fails: int, locked_until: float) -> None:
+    tmp = FAILLOCK_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fails": fails, "locked_until": locked_until}))
+    os.chown(tmp, 0, 0)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, FAILLOCK_FILE)
+
+
+def verify_pin(candidate: str) -> bool:
+    if not PIN_HASH_PATH.exists():
+        sys.exit("Error: PIN no configurado. Ejecuta 'root-lease set-pin'.")
+    st = PIN_HASH_PATH.lstat()
+    if st.st_uid != 0 or (st.st_mode & 0o077) != 0:
+        sys.exit("Error: permisos inseguros en /etc/root-lease/pin.hash.")
+    data = json.loads(PIN_HASH_PATH.read_text())
+    if data.get("alg") != "scrypt":
+        sys.exit("Error: formato de hash PIN no soportado.")
+    salt = bytes.fromhex(data["salt_hex"])
+    expected = bytes.fromhex(data["hash_hex"])
+    derived = hashlib.scrypt(
+        candidate.encode("utf-8"),
+        salt=salt,
+        n=int(data["n"]),
+        r=int(data["r"]),
+        p=int(data["p"]),
+        maxmem=64 * 1024 * 1024,
+        dklen=len(expected),
+    )
+    return hmac.compare_digest(derived, expected)
+
+
+def assuan_escape(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def find_pinentry_fallback() -> str | None:
+    for name in ("pinentry-qt", "pinentry-gnome3", "pinentry-gtk-2", "pinentry-gtk", "pinentry"):
+        path = find_bin(name, required=False)
+        if path:
+            return path
+    return None
+
+
+def prompt_pin_gui(
+    cfg: dict, duration: str, caller: str, error_msg: str | None = None
+) -> tuple[str, str | None]:
+    env = user_gui_env(cfg)
+    if "WAYLAND_DISPLAY" not in env and "XAUTHORITY" not in env:
+        sys.exit("Error: no hay sesión gráfica activa para mostrar el diálogo de PIN.")
+
+    timeout_sec = cfg["timeout"]
+
+    # Prefer the modern custom GTK4/PyQt6 prompt if installed
+    if os.path.exists(PROMPT_BIN):
+        cmd = [
+            PROMPT_BIN,
+            "--duration",
+            duration,
+            "--caller",
+            caller,
+            "--timeout",
+            str(timeout_sec),
+        ]
+        if error_msg:
+            cmd.extend(["--error", error_msg])
+        try:
+            res = subprocess.run(
+                cmd,
+                user=cfg["uid"],
+                group=cfg["gid"],
+                extra_groups=[],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec + 5,
+                check=False,
+            )
+            if res.returncode == 0:
+                return ("ok", res.stdout.rstrip("\r\n"))
+            if res.returncode == 1:
+                return ("cancelled", None)
+        except subprocess.TimeoutExpired:
+            return ("cancelled", None)
+        except Exception:
+            pass
+
+    # Fallback to pinentry
+    pinentry_bin = find_pinentry_fallback()
+    if not pinentry_bin:
+        sys.exit("Error: no se encontró ningún diálogo gráfico (root-lease-prompt ni pinentry).")
+
+    proc = subprocess.Popen(
+        [pinentry_bin],
+        user=cfg["uid"],
+        group=cfg["gid"],
+        extra_groups=[],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def read_response() -> tuple[str, str | None]:
+        data_val: str | None = None
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                return ("eof", None)
+            line = line.rstrip("\r\n")
+            if line.startswith("D "):
+                data_val = urllib.parse.unquote(line[2:])
+            elif line.startswith("OK"):
+                return ("ok", data_val)
+            elif line.startswith("ERR"):
+                return ("err", line)
+
+    def send_cmd(cmd: str) -> tuple[str, str | None]:
+        proc.stdin.write(cmd + "\n")
+        proc.stdin.flush()
+        return read_response()
+
+    try:
+        status, _ = read_response()
+        if status != "ok":
+            return ("err", None)
+
+        desc = (
+            "Solicitud de acceso root temporal (root-lease)\n\n"
+            f"Duración: {duration}\n"
+            f"Solicitado por: {caller}\n\n"
+            "Solo vive en RAM (/run/root-lease) y desaparece al vencer o apagar el PC."
+        )
+        send_cmd("SETTITLE " + assuan_escape("Acceso root temporal (root-lease)"))
+        send_cmd("SETDESC " + assuan_escape(desc))
+        send_cmd("SETPROMPT " + assuan_escape("PIN:"))
+        send_cmd("SETOK " + assuan_escape("Aprobar"))
+        send_cmd("SETCANCEL " + assuan_escape("Cancelar"))
+        send_cmd(f"SETTIMEOUT {timeout_sec}")
+        if error_msg:
+            send_cmd("SETERROR " + assuan_escape(error_msg))
+
+        status, val = send_cmd("GETPIN")
+        try:
+            proc.stdin.write("BYE\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+        proc.wait(timeout=5)
+
+        if status == "ok":
+            return ("ok", val or "")
+        return ("cancelled", None)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+
+
+def get_expiry_info() -> str:
+    systemctl_bin = find_bin("systemctl")
+    assert systemctl_bin is not None
+    res = subprocess.run(
+        [
+            systemctl_bin,
+            "list-timers",
+            "--no-legend",
+            "--no-pager",
+            "--full",
+            f"{UNIT_NAME}.timer",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    line = res.stdout.strip()
+    if not line:
+        return ""
+    parts = line.split()
+    if len(parts) < 5:
+        return ""
+    next_time = f"{parts[1]} {parts[2]} {parts[3]}"
+    left_parts: list[str] = []
+    for tok in parts[4:]:
+        if tok in {"-", "n/a"} or re.fullmatch(r"[A-Z][a-z]{2}", tok):
+            break
+        left_parts.append(tok)
+    if left_parts:
+        return f"{next_time} (quedan {' '.join(left_parts)})"
+    return next_time
+
+
+def activate_lease(cfg: dict, duration: str) -> None:
+    ensure_tmpfs_run()
+    visudo_bin = find_bin("visudo")
+    systemctl_bin = find_bin("systemctl")
+    systemd_run_bin = find_bin("systemd-run")
+    assert visudo_bin and systemctl_bin and systemd_run_bin
+
+    LEASE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(LEASE_DIR, 0, 0)
+    os.chmod(LEASE_DIR, 0o750)
+
+    tmp_file = LEASE_DIR / "lease.tmp"
+    try:
+        tmp_file.write_text(f"{cfg['user']} ALL=(ALL:ALL) NOPASSWD: ALL\n")
+        os.chown(tmp_file, 0, 0)
+        os.chmod(tmp_file, 0o440)
+        subprocess.run(
+            [visudo_bin, "-cf", str(tmp_file)],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+
+        subprocess.run(
+            [systemctl_bin, "stop", f"{UNIT_NAME}.timer", f"{UNIT_NAME}.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            [systemctl_bin, "reset-failed", f"{UNIT_NAME}.timer", f"{UNIT_NAME}.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+        os.replace(tmp_file, LEASE_FILE)
+    except Exception:
+        tmp_file.unlink(missing_ok=True)
+        raise
+
+    subprocess.run(
+        [
+            systemd_run_bin,
+            "--quiet",
+            f"--unit={UNIT_NAME}",
+            f"--description=Expire temporary root-lease for {cfg['user']}",
+            f"--on-active={duration}",
+            "--timer-property=AccuracySec=1s",
+            "/usr/local/sbin/root-lease-grant",
+            "expire",
+        ],
+        check=True,
+    )
+
+    expiry = get_expiry_info()
+    msg = f"Expira: {expiry}" if expiry else f"Expira en {duration}"
+    notify_user(cfg, "security-medium", f"root-lease activo ({duration})", f"{msg}. Revoca con: root-lease off")
+    print(f"root-lease activo por {duration} ({msg}).")
+    print("Solo vive en RAM (/run/root-lease): se borra al expirar o si apagas/reinicias el PC.")
+
+
+def cmd_grant(cfg: dict, raw_duration: str) -> None:
+    duration = validate_duration(raw_duration)
+    caller = describe_caller()
+    ensure_state_dir()
+
+    with open(LOCK_FILE, "w") as lock_fp:
+        os.chmod(LOCK_FILE, 0o600)
+        try:
+            fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Ya hay una solicitud de root-lease abierta en pantalla.")
+
+        state = load_faillock()
+        now = time.time()
+        if now < state["locked_until"]:
+            rem_min = max(1, int((state["locked_until"] - now + 59) // 60))
+            msg = f"PIN bloqueado por {rem_min} min (demasiados fallos). Usa 'root-lease unlock' con tu contraseña de usuario."
+            notify_user(cfg, "security-low", "root-lease bloqueado", msg)
+            sys.exit(msg)
+
+        if state["locked_until"] > 0 and now >= state["locked_until"]:
+            state = {"fails": 0, "locked_until": 0.0}
+            save_faillock(0, 0.0)
+
+        error_msg: str | None = None
+        while True:
+            status, pin = prompt_pin_gui(cfg, duration, caller, error_msg=error_msg)
+            if status != "ok" or pin is None:
+                sys.exit("Solicitud de root-lease cancelada por el usuario.")
+
+            if pin != "" and verify_pin(pin):
+                save_faillock(0, 0.0)
+                activate_lease(cfg, duration)
+                return
+
+            time.sleep(FAIL_DELAY_SECONDS)
+            state["fails"] += 1
+            remaining = MAX_FAILS - state["fails"]
+            if remaining <= 0:
+                locked_until = time.time() + LOCKOUT_SECONDS
+                save_faillock(state["fails"], locked_until)
+                msg = f"PIN incorrecto {MAX_FAILS} veces. Bloqueado por {LOCKOUT_SECONDS // 60} min."
+                notify_user(cfg, "security-low", "root-lease bloqueado", msg)
+                sys.exit(msg)
+            else:
+                save_faillock(state["fails"], 0.0)
+                error_msg = f"PIN incorrecto (quedan {remaining} intento{'s' if remaining != 1 else ''})."
+
+
+def cmd_revoke(cfg: dict, expired: bool = False) -> None:
+    systemctl_bin = find_bin("systemctl")
+    assert systemctl_bin is not None
+    if not expired:
+        subprocess.run(
+            [systemctl_bin, "stop", f"{UNIT_NAME}.timer", f"{UNIT_NAME}.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            [systemctl_bin, "reset-failed", f"{UNIT_NAME}.timer", f"{UNIT_NAME}.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    LEASE_FILE.unlink(missing_ok=True)
+    if expired:
+        notify_user(cfg, "security-high", "root-lease expiró", "sudo volvió a pedir contraseña.")
+    else:
+        notify_user(cfg, "security-high", "root-lease revocado", "sudo volvió a pedir contraseña.")
+        print("root-lease revocado: sudo volvió a pedir contraseña.")
+
+
+def main() -> None:
+    ensure_root()
+    cfg = load_config()
+    if len(sys.argv) < 2:
+        sys.exit("Uso interno: root-lease-grant <grant <duración> | revoke | expire>")
+
+    action = sys.argv[1]
+    if action == "grant" and len(sys.argv) == 3:
+        cmd_grant(cfg, sys.argv[2])
+    elif action == "revoke" and len(sys.argv) == 2:
+        cmd_revoke(cfg, expired=False)
+    elif action == "expire" and len(sys.argv) == 2:
+        cmd_revoke(cfg, expired=True)
+    else:
+        sys.exit("Argumentos inválidos.")
+
+
+if __name__ == "__main__":
+    main()

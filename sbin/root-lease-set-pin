@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""
+Root-owned helper to set/change the root-lease PIN or unlock faillock.
+Installed at /usr/local/sbin/root-lease-set-pin (0755 root:root).
+MUST NOT be granted NOPASSWD in sudoers — always requires real user sudo password.
+"""
+
+import getpass
+import hashlib
+import json
+import os
+import secrets
+import sys
+from pathlib import Path
+
+PIN_DIR = Path("/etc/root-lease")
+PIN_HASH_PATH = PIN_DIR / "pin.hash"
+STATE_DIR = Path("/run/root-lease-state")
+FAILLOCK_FILE = STATE_DIR / "faillock.json"
+MIN_PIN_LEN = 4
+
+
+def ensure_root() -> None:
+    if os.geteuid() != 0:
+        sys.exit("Error: root-lease-set-pin debe ejecutarse con sudo.")
+
+
+def reset_faillock() -> None:
+    if FAILLOCK_FILE.exists():
+        FAILLOCK_FILE.unlink(missing_ok=True)
+
+
+def store_pin(pin: str) -> None:
+    if len(pin) < MIN_PIN_LEN:
+        sys.exit(f"Error: el PIN debe tener al menos {MIN_PIN_LEN} caracteres.")
+
+    PIN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(PIN_DIR, 0, 0)
+    os.chmod(PIN_DIR, 0o700)
+
+    salt = secrets.token_bytes(16)
+    n, r, p = 32768, 8, 1
+    derived = hashlib.scrypt(
+        pin.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        maxmem=64 * 1024 * 1024,
+        dklen=32,
+    )
+    payload = {
+        "alg": "scrypt",
+        "n": n,
+        "r": r,
+        "p": p,
+        "salt_hex": salt.hex(),
+        "hash_hex": derived.hex(),
+    }
+
+    tmp = PIN_HASH_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    os.chown(tmp, 0, 0)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PIN_HASH_PATH)
+    reset_faillock()
+    print("PIN de root-lease actualizado correctamente (hash scrypt en /etc/root-lease/pin.hash).")
+
+
+def main() -> None:
+    ensure_root()
+    args = sys.argv[1:]
+    if args == ["--unlock"]:
+        reset_faillock()
+        print("Bloqueo de PIN de root-lease reiniciado.")
+        return
+
+    if len(args) == 2 and args[0] == "--from-file":
+        pin = Path(args[1]).read_text(encoding="utf-8").rstrip("\r\n")
+        store_pin(pin)
+        return
+
+    if args:
+        sys.exit("Uso: root-lease-set-pin [--unlock | --from-file <archivo>]")
+
+    pin1 = getpass.getpass(f"Nuevo PIN para root-lease (recomendado 6+ dígitos, mín. {MIN_PIN_LEN}): ")
+    if len(pin1) < MIN_PIN_LEN:
+        sys.exit(f"Error: el PIN debe tener al menos {MIN_PIN_LEN} caracteres.")
+    pin2 = getpass.getpass("Confirmar nuevo PIN: ")
+    if pin1 != pin2:
+        sys.exit("Error: los PIN no coinciden.")
+    store_pin(pin1)
+
+
+if __name__ == "__main__":
+    main()
