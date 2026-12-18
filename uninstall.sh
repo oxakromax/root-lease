@@ -13,6 +13,7 @@ rm -f /etc/tmpfiles.d/root-lease.conf
 rm -rf /etc/root-lease
 rm -f /usr/local/sbin/root-lease-grant
 rm -f /usr/local/sbin/root-lease-set-pin
+rm -f /usr/local/sbin/root-lease-link-phone
 rm -f /usr/local/sbin/root-lease-prompt
 rm -f /usr/local/bin/root-lease
 

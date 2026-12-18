@@ -72,7 +72,7 @@ def fmt_mmss(sec: int) -> str:
 
 
 class RootLeaseApp(Adw.Application):
-    def __init__(self, duration: str, caller: str, error_msg: str | None, timeout_sec: int) -> None:
+    def __init__(self, duration: str, caller: str, error_msg: str | None, timeout_sec: int, phone: bool) -> None:
         super().__init__(
             application_id="local.rootlease.Prompt",
             flags=Gio.ApplicationFlags.NON_UNIQUE,
@@ -81,6 +81,7 @@ class RootLeaseApp(Adw.Application):
         self.caller = caller
         self.error_msg = error_msg
         self.remaining = timeout_sec
+        self.phone = phone
         self.pin_value: str | None = None
         self.win: Adw.ApplicationWindow | None = None
         self.pin_row: Adw.PasswordEntryRow | None = None
@@ -187,6 +188,13 @@ class RootLeaseApp(Adw.Application):
         pin_group.add(pin_row)
         pin_box.append(pin_group)
 
+        if self.phone:
+            phone_lbl = Gtk.Label(label="También puedes aprobarlo con tu huella en el celular.", xalign=0.0)
+            phone_lbl.add_css_class("dim-label")
+            phone_lbl.add_css_class("caption")
+            phone_lbl.set_wrap(True)
+            pin_box.append(phone_lbl)
+
         if self.error_msg:
             err_lbl = Gtk.Label(label=self.error_msg, xalign=0.0)
             err_lbl.add_css_class("error-banner")
@@ -283,6 +291,7 @@ def main() -> int:
     parser.add_argument("--caller", default="sesión local")
     parser.add_argument("--error", default=None)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--phone", action="store_true")
     args = parser.parse_args()
 
     app = RootLeaseApp(
@@ -290,6 +299,7 @@ def main() -> int:
         caller=args.caller,
         error_msg=args.error,
         timeout_sec=args.timeout,
+        phone=args.phone,
     )
     app.run([])
     if app.pin_value is not None:

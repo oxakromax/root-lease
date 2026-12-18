@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""
+Root-owned helper to link (or unlink) the phone that may approve root leases.
+Installed at /usr/local/sbin/root-lease-link-phone (0755 root:root).
+MUST NOT be granted NOPASSWD in sudoers: whoever picks the key decides who can give root.
+
+It copies the public key of the phone paired with vistobueno (`vb`) to a root-owned file.
+No secret is copied: root only needs the public key to verify approvals.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_PATH = Path("/etc/root-lease/config.json")
+PHONE_PATH = Path("/etc/root-lease/phone.json")
+P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+MAX_CONFIG_BYTES = 64 * 1024
+
+
+def find_vb(home: str) -> str | None:
+    for path in (f"{home}/.local/bin/vb", "/usr/local/bin/vb", "/usr/bin/vb"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def supports_proof(vb: str, pw: pwd.struct_passwd) -> bool:
+    try:
+        res = subprocess.run(
+            [vb, "aprobar", "--help"],
+            user=pw.pw_uid,
+            group=pw.pw_gid,
+            extra_groups=[],
+            env={"HOME": pw.pw_dir, "PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return b"--comprobante" in res.stdout
+
+
+def read_pairing(pw: pwd.struct_passwd) -> dict | None:
+    """Read vb's public pairing data. The file belongs to the user: validate everything."""
+    path = Path(pw.pw_dir) / ".config/vistobueno/config.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fp:
+        st = os.fstat(fp.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != pw.pw_uid:
+            return None
+        raw = fp.read(MAX_CONFIG_BYTES)
+    try:
+        data = json.loads(raw)
+        mailbox, spki_b64 = data["mailbox"], data["phoneSpki"]
+        spki = base64.urlsafe_b64decode(spki_b64 + "=" * (-len(spki_b64) % 4))
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{22}", mailbox):
+        return None
+    if len(spki) != 91 or not spki.startswith(P256_SPKI_PREFIX):
+        return None
+    name = "".join(c if c.isprintable() else "?" for c in str(data.get("phoneName", "")))[:64]
+    return {"mailbox": mailbox, "spki": spki_b64, "name": name, "fingerprint": hashlib.sha256(spki).hexdigest()}
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        sys.exit("Error: root-lease-link-phone debe ejecutarse con sudo.")
+    args = sys.argv[1:]
+    if args == ["--unlink"]:
+        PHONE_PATH.unlink(missing_ok=True)
+        print("Celular desvinculado: root-lease solo se aprueba con el PIN.")
+        return
+    if args not in ([], ["--if-available"]):
+        sys.exit("Uso: root-lease-link-phone [--unlink | --if-available]")
+    optional = bool(args)
+
+    def stop(msg: str) -> None:
+        if optional:
+            print(f"Aprobación desde el celular no activada: {msg}")
+            sys.exit(0)
+        sys.exit(f"Error: {msg}")
+
+    if not CONFIG_PATH.exists():
+        sys.exit("Error: falta /etc/root-lease/config.json. Ejecuta install.sh primero.")
+    pw = pwd.getpwnam(json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["user"])
+    vb = find_vb(pw.pw_dir)
+    if vb is None:
+        stop("no se encontró vb (vistobueno).")
+    pairing = read_pairing(pw)
+    if pairing is None:
+        stop("vb no está emparejado con un celular ('vb emparejar').")
+    if not supports_proof(vb, pw):
+        stop("esta versión de vb no tiene 'aprobar --comprobante'; actualízala.")
+
+    tmp = PHONE_PATH.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"vb": vb, **{k: pairing[k] for k in ("mailbox", "spki", "name")}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chown(tmp, 0, 0)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PHONE_PATH)
+    print(f"Celular vinculado: {pairing['name']} (huella de la clave: {pairing['fingerprint'][:16]}).")
+    print("root-lease se puede aprobar con el PIN o con la huella en ese celular.")
+
+
+if __name__ == "__main__":
+    main()

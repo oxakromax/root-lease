@@ -219,8 +219,9 @@ resolve_dependencies() {
   fi
 }
 
-# Ask sudo password once upfront so dependency install + setup don't prompt twice
-sudo -v
+# Ask sudo password once upfront so dependency install + setup don't prompt twice.
+# With an active lease `sudo -v` would still ask, so try without a password first.
+sudo -n true 2>/dev/null || sudo -v
 
 resolve_dependencies
 
@@ -275,6 +276,7 @@ install -d -m 0755 /usr/local/bin /usr/local/sbin
 install -m 0755 -o root -g root "${script_dir}/bin/root-lease" /usr/local/bin/root-lease
 install -m 0755 -o root -g root "${script_dir}/sbin/root-lease-grant" /usr/local/sbin/root-lease-grant
 install -m 0755 -o root -g root "${script_dir}/sbin/root-lease-set-pin" /usr/local/sbin/root-lease-set-pin
+install -m 0755 -o root -g root "${script_dir}/sbin/root-lease-link-phone" /usr/local/sbin/root-lease-link-phone
 
 if [ -n "$prompt_src" ]; then
   install -m 0755 -o root -g root "$prompt_src" /usr/local/sbin/root-lease-prompt
@@ -328,6 +330,14 @@ if [ ! -f /etc/root-lease/pin.hash ]; then
   /usr/local/sbin/root-lease-set-pin
 else
   echo "PIN existente conservado en /etc/root-lease/pin.hash (cámbialo con 'root-lease set-pin')."
+fi
+
+# If vistobueno (vb) is installed and paired, also allow approving from the phone.
+# A phone that is already linked is kept: changing it must be an explicit decision.
+if [ -f /etc/root-lease/phone.json ]; then
+  echo "Celular vinculado conservado (cámbialo con 'root-lease link-phone')."
+else
+  /usr/local/sbin/root-lease-link-phone --if-available
 fi
 ROOTEOF
 

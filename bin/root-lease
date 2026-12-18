@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Temporary, RAM-only sudo lease with graphical PIN approval.
+# Temporary, RAM-only sudo lease approved with a PIN or from a linked phone (vistobueno).
 # Vanishes automatically when the timer expires or if the PC shuts down/reboots.
 
 UNIT_NAME="root-lease-expire"
 GRANT_HELPER="/usr/local/sbin/root-lease-grant"
 SETPIN_HELPER="/usr/local/sbin/root-lease-set-pin"
+LINK_HELPER="/usr/local/sbin/root-lease-link-phone"
 DEFAULT_DURATION="30m"
 
 usage() {
@@ -19,6 +20,9 @@ Uso:
   root-lease off          Revoca el acceso inmediatamente.
   root-lease set-pin      Cambia el PIN (requiere tu contraseña real de sudo).
   root-lease unlock       Quita el bloqueo tras 3 PINs fallidos (requiere sudo real).
+  root-lease link-phone   Permite aprobar también con la huella en el celular emparejado
+                          con vistobueno (vb). Requiere sudo real.
+  root-lease unlink-phone Vuelve a permitir solo el PIN (requiere sudo real).
   root-lease -h|--help    Muestra esta ayuda.
 EOF
 }
@@ -72,6 +76,12 @@ main() {
       ;;
     unlock)
       sudo -k "$SETPIN_HELPER" --unlock
+      ;;
+    link-phone)
+      sudo -k "$LINK_HELPER"
+      ;;
+    unlink-phone)
+      sudo -k "$LINK_HELPER" --unlink
       ;;
     *)
       if [ "$#" -gt 1 ]; then

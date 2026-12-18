@@ -108,7 +108,7 @@ def make_eye_icon(visible: bool, dpr: float = 2.0) -> QIcon:
 
 
 class RootLeaseDialog(QDialog):
-    def __init__(self, duration: str, caller: str, error_msg: str | None, timeout_sec: int) -> None:
+    def __init__(self, duration: str, caller: str, error_msg: str | None, timeout_sec: int, phone: bool) -> None:
         super().__init__()
         self.pin_value: str | None = None
         self.remaining = timeout_sec
@@ -238,6 +238,12 @@ class RootLeaseDialog(QDialog):
         input_lay.addWidget(self.eye_btn)
 
         pin_block.addWidget(input_wrap)
+
+        if phone:
+            phone_lbl = QLabel("También puedes aprobarlo con tu huella en el celular.")
+            phone_lbl.setObjectName("Subtitle")
+            phone_lbl.setWordWrap(True)
+            pin_block.addWidget(phone_lbl)
 
         if error_msg:
             err = QLabel(error_msg)
@@ -391,6 +397,7 @@ def main() -> int:
     parser.add_argument("--caller", default="sesión local")
     parser.add_argument("--error", default=None)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--phone", action="store_true")
     args = parser.parse_args()
 
     app = QApplication([sys.argv[0]])
@@ -402,6 +409,7 @@ def main() -> int:
         caller=args.caller,
         error_msg=args.error,
         timeout_sec=args.timeout,
+        phone=args.phone,
     )
     if dlg.exec() == QDialog.DialogCode.Accepted and dlg.pin_value is not None:
         sys.stdout.write(dlg.pin_value + "\n")
