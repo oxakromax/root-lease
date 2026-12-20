@@ -332,7 +332,7 @@ else
   echo "PIN existente conservado en /etc/root-lease/pin.hash (cámbialo con 'root-lease set-pin')."
 fi
 
-# If vistobueno (vb) is installed and paired, also allow approving from the phone.
+# If Countersign (csign) is installed and paired, also allow approving from the phone.
 # A phone that is already linked is kept: changing it must be an explicit decision.
 if [ -f /etc/root-lease/phone.json ]; then
   echo "Celular vinculado conservado (cámbialo con 'root-lease link-phone')."

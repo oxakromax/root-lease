@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Root-owned helper for temporary, RAM-only sudo leases approved with a PIN on this PC
-or, when a phone is linked, with a fingerprint on it through vistobueno (`vb`).
+or, when a phone is linked, with a fingerprint on it through Countersign (`csign`).
 Installed at /usr/local/sbin/root-lease-grant (0755 root:root).
 Reads target user configuration from /etc/root-lease/config.json (0644 root:root).
 """
@@ -41,7 +41,7 @@ PROMPT_BIN = "/usr/local/sbin/root-lease-prompt"
 GRANT_BIN = "/usr/local/sbin/root-lease-grant"
 PINENTRY_TIMEOUT = 300
 MAX_PROOF_BYTES = 64 * 1024
-# vistobueno accepts requests valid for 30 s to 15 min.
+# Countersign accepts requests valid for 30 s to 15 min.
 PHONE_MIN_SECONDS = 30
 PHONE_MAX_SECONDS = 900
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
@@ -338,7 +338,7 @@ def load_phone() -> dict | None:
 
 
 def unb64(text: object) -> bytes:
-    """Strict base64url without padding, as used by the vistobueno protocol."""
+    """Strict base64url without padding, as used by the Countersign protocol."""
     if not isinstance(text, str) or not re.fullmatch(r"[A-Za-z0-9_-]*", text):
         raise ValueError("base64")
     raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -400,7 +400,7 @@ def verify_phone_proof(
     """
     Check that the linked phone signed, with a fingerprint, exactly this request.
 
-    `raw` comes from `vb`, which runs as the user and is NOT trusted: the only thing
+    `raw` comes from `csign`, which runs as the user and is NOT trusted: the only thing
     that counts is the ES256 signature made by the pinned key over the request bytes,
     and that those bytes say what root asked for, now. Returns the request id.
     Raises ValueError otherwise.
@@ -454,7 +454,7 @@ class PhoneApproval:
         self._dialog: subprocess.Popen | None = None
         self._not_before = int(time.time())
         valid = min(max(cfg["timeout"], PHONE_MIN_SECONDS), PHONE_MAX_SECONDS)
-        # vb only carries messages. It runs as the user, never as root.
+        # csign only carries messages. It runs as the user, never as root.
         self._proc = subprocess.Popen(
             [
                 phone["vb"], "aprobar", "--comprobante",
@@ -815,7 +815,7 @@ def cmd_grant(cfg: dict, raw_duration: str) -> None:
             try:
                 phone = PhoneApproval(cfg, linked, duration, caller)
             except OSError:
-                print("Aviso: no se pudo ejecutar vb; solo se podrá aprobar con el PIN.", file=sys.stderr)
+                print("Aviso: no se pudo ejecutar csign; solo se podrá aprobar con el PIN.", file=sys.stderr)
         try:
             approve_and_activate(cfg, duration, caller, state, gui, phone)
         finally:

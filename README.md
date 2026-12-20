@@ -10,7 +10,7 @@ Pensado para darle a agentes de IA (Claude Code, Antigravity, Codex, etc.) o scr
   - La **duración solicitada**
   - **Qué proceso** la pidió
   - Un campo para tu **PIN de aprobación** (y cuenta regresiva de cierre automático de 5 min)
-- Si tienes [vistobueno](https://github.com/oxakromax/vistobueno) (`vb`) emparejado, la misma solicitud llega **a la vez a tu celular** y puedes aprobarla con la huella. Gana la primera respuesta; la otra se cancela. Sin sesión gráfica (por ejemplo, por SSH) basta el celular.
+- Si tienes [Countersign](https://countersign.slimes.dev) (`csign`) emparejado, la misma solicitud llega **a la vez a tu celular** y puedes aprobarla con la huella. Gana la primera respuesta; la otra se cancela. Sin sesión gráfica (por ejemplo, por SSH) basta el celular.
 - Al aprobar:
   - Crea `/run/root-lease/lease` en **RAM (`tmpfs`)**, validado con `visudo -cf` y cargado mediante `@includedir /run/root-lease`.
   - Programa un timer transitorio de `systemd` (`root-lease-expire.timer`) que **borra el archivo automáticamente al expirar** y muestra una notificación de escritorio.
@@ -26,11 +26,11 @@ Pensado para darle a agentes de IA (Claude Code, Antigravity, Codex, etc.) o scr
 
 ### Aprobación desde el celular
 
-- `install.sh` la activa sola si encuentra `vb` emparejado. Si lo instalas después, o emparejas otro celular, ejecuta `root-lease link-phone`. `root-lease unlink-phone` la quita. Ambos piden tu contraseña real de Linux.
-- **`root` no confía en `vb`.** `vb` corre como tu usuario y solo transporta los mensajes. El helper guarda una copia propia de la clave pública del celular (`/etc/root-lease/phone.json`) y verifica que la firma corresponda exactamente a la duración, el solicitante y el momento de esta solicitud. Reemplazar `vb` o reutilizar una aprobación vieja no da acceso.
-- Solo vale la firma que exige huella. No sirven la entrega automática del celular ni la ventana de escritorio de vistobueno.
+- `install.sh` la activa sola si encuentra `csign` emparejado. Si lo instalas después, o emparejas otro celular, ejecuta `root-lease link-phone`. `root-lease unlink-phone` la quita. Ambos piden tu contraseña real de Linux.
+- **`root` no confía en `csign`.** `csign` corre como tu usuario y solo transporta los mensajes. El helper guarda una copia propia de la clave pública del celular (`/etc/root-lease/phone.json`) y verifica que la firma corresponda exactamente a la duración, el solicitante y el momento de esta solicitud. Reemplazar `csign` o reutilizar una aprobación vieja no da acceso.
+- Solo vale la firma que exige huella. No sirven la entrega automática del celular ni la ventana de escritorio de Countersign.
 - Rechazar en el celular cierra el diálogo, y cancelar el diálogo retira la solicitud del celular. Si el celular o la red fallan, el PIN sigue funcionando. Con el PIN bloqueado por intentos fallidos tampoco se puede pedir por el celular.
-- Requiere `openssl` y una versión de `vb` con `aprobar --comprobante`.
+- Requiere `openssl` y una versión de `csign` con `aprobar --comprobante`.
 
 ## Requisitos y dependencias
 

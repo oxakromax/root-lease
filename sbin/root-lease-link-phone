@@ -4,7 +4,7 @@ Root-owned helper to link (or unlink) the phone that may approve root leases.
 Installed at /usr/local/sbin/root-lease-link-phone (0755 root:root).
 MUST NOT be granted NOPASSWD in sudoers: whoever picks the key decides who can give root.
 
-It copies the public key of the phone paired with vistobueno (`vb`) to a root-owned file.
+It copies the public key of the phone paired with Countersign (`csign`) to a root-owned file.
 No secret is copied: root only needs the public key to verify approvals.
 """
 
@@ -25,17 +25,17 @@ P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107
 MAX_CONFIG_BYTES = 64 * 1024
 
 
-def find_vb(home: str) -> str | None:
-    for path in (f"{home}/.local/bin/vb", "/usr/local/bin/vb", "/usr/bin/vb"):
+def find_csign(home: str) -> str | None:
+    for path in (f"{home}/.local/bin/csign", "/usr/local/bin/csign", "/usr/bin/csign"):
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     return None
 
 
-def supports_proof(vb: str, pw: pwd.struct_passwd) -> bool:
+def supports_proof(csign: str, pw: pwd.struct_passwd) -> bool:
     try:
         res = subprocess.run(
-            [vb, "aprobar", "--help"],
+            [csign, "aprobar", "--help"],
             user=pw.pw_uid,
             group=pw.pw_gid,
             extra_groups=[],
@@ -51,8 +51,8 @@ def supports_proof(vb: str, pw: pwd.struct_passwd) -> bool:
 
 
 def read_pairing(pw: pwd.struct_passwd) -> dict | None:
-    """Read vb's public pairing data. The file belongs to the user: validate everything."""
-    path = Path(pw.pw_dir) / ".config/vistobueno/config.json"
+    """Read csign's public pairing data. The file belongs to the user: validate everything."""
+    path = Path(pw.pw_dir) / ".config/countersign/config.json"
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -97,18 +97,19 @@ def main() -> None:
     if not CONFIG_PATH.exists():
         sys.exit("Error: falta /etc/root-lease/config.json. Ejecuta install.sh primero.")
     pw = pwd.getpwnam(json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["user"])
-    vb = find_vb(pw.pw_dir)
-    if vb is None:
-        stop("no se encontró vb (vistobueno).")
+    csign = find_csign(pw.pw_dir)
+    if csign is None:
+        stop("no se encontró csign (Countersign).")
     pairing = read_pairing(pw)
     if pairing is None:
-        stop("vb no está emparejado con un celular ('vb emparejar').")
-    if not supports_proof(vb, pw):
-        stop("esta versión de vb no tiene 'aprobar --comprobante'; actualízala.")
+        stop("csign no está emparejado con un celular ('csign emparejar').")
+    if not supports_proof(csign, pw):
+        stop("esta versión de csign no tiene 'aprobar --comprobante'; actualízala.")
 
     tmp = PHONE_PATH.with_suffix(".tmp")
+    # root-lease-grant reads the command path from "vb", the tool's former name.
     tmp.write_text(
-        json.dumps({"vb": vb, **{k: pairing[k] for k in ("mailbox", "spki", "name")}}, indent=2) + "\n",
+        json.dumps({"vb": csign, **{k: pairing[k] for k in ("mailbox", "spki", "name")}}, indent=2) + "\n",
         encoding="utf-8",
     )
     os.chown(tmp, 0, 0)
