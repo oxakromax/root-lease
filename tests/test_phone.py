@@ -20,7 +20,7 @@ spec = importlib.util.spec_from_loader("grant", loader)
 grant = importlib.util.module_from_spec(spec)
 loader.exec_module(grant)
 
-REASON = "Dar acceso root (sudo sin contraseña) por 30m. Lo pide: bash ← claude"
+REASON = "Grant root access (passwordless sudo) for 30m. Requested by: bash ← claude"
 COMMAND = [grant.GRANT_BIN, "grant", "30m"]
 MAILBOX = "A" * 22
 
@@ -106,7 +106,7 @@ class VerifyProofTest(unittest.TestCase):
 
     def test_rejects_an_approval_for_something_else(self) -> None:
         # All correctly signed by the real phone, but for another request.
-        self.assertRejected(self.proof(request={"reason": "Publicar en npm"}))
+        self.assertRejected(self.proof(request={"reason": "Publish to npm"}))
         self.assertRejected(self.proof(request={"command": ["/usr/bin/npm", "publish"]}))
         self.assertRejected(self.proof(), reason=REASON.replace("30m", "8h"))
         self.assertRejected(self.proof(), command=[grant.GRANT_BIN, "grant", "8h"])
@@ -126,14 +126,14 @@ class VerifyProofTest(unittest.TestCase):
 
     def test_rejects_duplicate_keys_and_garbage(self) -> None:
         p = json.loads(grant.unb64(self.proof()["request"]))
-        dup = json.dumps(p).replace("{", '{"reason": "Encender la luz", ', 1).encode()
+        dup = json.dumps(p).replace("{", '{"reason": "Turn on the light", ', 1).encode()
         self.assertRejected(self.proof(raw_request=dup))
         for raw in (b"", b"null", b"[]", b"{}", b"\xff", b'{"request":1,"response":{"alg":"ES256"}}'):
             self.assertRejected(raw)
 
 
 class FlowTest(unittest.TestCase):
-    """PIN dialog and phone at the same time, with a fake vb and a fake dialog."""
+    """PIN dialog and phone at the same time, with a fake csign and a fake dialog."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -152,6 +152,7 @@ class FlowTest(unittest.TestCase):
             ("PROMPT_BIN", str(self.dir / "prompt")),
             ("PHONE_LAST_FILE", self.dir / "last"),
             ("FAIL_DELAY_SECONDS", 0),
+            ("LANG_CODE", "en"),
             ("save_faillock", lambda *a: None),
             ("notify_user", lambda *a: None),
             ("user_gui_env", lambda cfg: {"PATH": "/usr/bin:/bin"}),
@@ -171,15 +172,15 @@ class FlowTest(unittest.TestCase):
         path.chmod(0o755)
         return str(path)
 
-    def run_flow(self, vb: str | None, prompt: str, *, gui=True, verified=True) -> tuple[str, float]:
+    def run_flow(self, csign: str | None, prompt: str, *, gui=True, verified=True) -> tuple[str, float]:
         self.script("prompt", prompt)
         verifier = mock.Mock(return_value="id") if verified else mock.Mock(side_effect=ValueError)
         start = time.monotonic()
         message = ""
         with mock.patch.object(grant, "verify_phone_proof", verifier):
             phone = None
-            if vb is not None:
-                linked = {"vb": self.script("vb", vb), "mailbox": MAILBOX, "spki": b""}
+            if csign is not None:
+                linked = {"csign": self.script("csign", csign), "mailbox": MAILBOX, "spki": b""}
                 phone = grant.PhoneApproval(self.cfg, linked, "30m", "bash")
             try:
                 grant.approve_and_activate(
@@ -200,29 +201,29 @@ class FlowTest(unittest.TestCase):
     def test_phone_denial_closes_the_dialog(self) -> None:
         msg, took = self.run_flow("exit 120", "exec sleep 30")
         self.assertEqual(self.granted, [])
-        self.assertIn("rechazada", msg)
+        self.assertIn("rejected", msg)
         self.assertLess(took, 5)
 
     def test_pin_wins_and_withdraws_the_phone_request(self) -> None:
-        mark = self.dir / "retirada"
-        vb = f"trap 'touch {mark}; exit 143' TERM; while :; do sleep 0.05; done"
-        self.run_flow(vb, "sleep 0.3; echo 1234")
+        mark = self.dir / "withdrawn"
+        csign = f"trap 'touch {mark}; exit 143' TERM; while :; do sleep 0.05; done"
+        self.run_flow(csign, "sleep 0.3; echo 1234")
         self.assertEqual(self.granted, ["30m"])
         self.assertTrue(mark.exists())
 
     def test_cancelled_dialog_withdraws_the_phone_request(self) -> None:
-        mark = self.dir / "retirada"
-        vb = f"trap 'touch {mark}; exit 143' TERM; while :; do sleep 0.05; done"
-        msg, _ = self.run_flow(vb, "sleep 0.3; exit 1")
+        mark = self.dir / "withdrawn"
+        csign = f"trap 'touch {mark}; exit 143' TERM; while :; do sleep 0.05; done"
+        msg, _ = self.run_flow(csign, "sleep 0.3; exit 1")
         self.assertEqual(self.granted, [])
-        self.assertIn("cancelada", msg)
+        self.assertIn("cancelled", msg)
         self.assertTrue(mark.exists())
 
-    def test_vb_exit_zero_is_not_an_approval(self) -> None:
+    def test_csign_exit_zero_is_not_an_approval(self) -> None:
         # The fake approval must neither grant root nor close the dialog.
         msg, _ = self.run_flow("echo '{}'", "sleep 0.5; exit 1", verified=False)
         self.assertEqual(self.granted, [])
-        self.assertIn("cancelada", msg)
+        self.assertIn("cancelled", msg)
 
     def test_pin_still_works_when_the_phone_fails(self) -> None:
         self.run_flow("exit 124", "sleep 0.3; echo 1234")
@@ -231,7 +232,7 @@ class FlowTest(unittest.TestCase):
     def test_wrong_pin_never_grants(self) -> None:
         msg, _ = self.run_flow(None, "echo 0000")
         self.assertEqual(self.granted, [])
-        self.assertIn("Bloqueado", msg)
+        self.assertIn("Locked", msg)
 
     def test_without_screen_only_the_phone_decides(self) -> None:
         self.run_flow("echo '{}'", "echo 1234", gui=False)
@@ -240,6 +241,59 @@ class FlowTest(unittest.TestCase):
         self.run_flow("exit 124", "echo 1234", gui=False)
         self.assertEqual(self.granted, [])
 
+
+class LoadPhoneTest(unittest.TestCase):
+    def load(self, data: dict) -> dict | None:
+        fake = mock.MagicMock()
+        fake.exists.return_value = True
+        fake.lstat.return_value = mock.Mock(st_mode=0o100600, st_uid=0)
+        fake.read_text.return_value = json.dumps(data)
+        with mock.patch.object(grant, "PHONE_PATH", fake):
+            return grant.load_phone()
+
+    def test_reads_csign_and_the_key_written_before_the_rename(self) -> None:
+        spki = b64(b"k" * 91)
+        for key in ("csign", "vb"):  # "vb": phone.json written by older versions
+            phone = self.load({key: "/bin/sh", "mailbox": MAILBOX, "spki": spki})
+            self.assertEqual(phone["csign"], "/bin/sh")
+
+    def test_missing_binary_falls_back_to_the_pin(self) -> None:
+        with mock.patch("sys.stderr"):
+            self.assertIsNone(self.load({"csign": "/nonexistent/csign", "mailbox": MAILBOX, "spki": ""}))
+
+
+class LanguageTest(unittest.TestCase):
+    def pick(self, configured="", saved="", **env) -> str:
+        return grant.pick_language(configured, env, saved)
+
+    def test_follows_the_locale_like_gettext(self) -> None:
+        self.assertEqual(self.pick(LANG="es_CL.UTF-8"), "es")
+        self.assertEqual(self.pick(LANG="pt_BR.UTF-8"), "pt")
+        self.assertEqual(self.pick(LANG="ES_ES.UTF-8"), "es")
+        self.assertEqual(self.pick(LANG="de_DE.UTF-8"), "en")
+        self.assertEqual(self.pick(LC_ALL="C", LANG="es_CL.UTF-8"), "en")  # LC_ALL wins
+        self.assertEqual(self.pick(LC_MESSAGES="pt_BR.UTF-8", LANG="es_CL.UTF-8"), "pt")
+        self.assertEqual(self.pick(LANG="en_US.UTF-8", LANGUAGE="de:pt_BR:es"), "pt")
+        self.assertEqual(self.pick(LANG="C", LANGUAGE="es"), "en")  # gettext ignores LANGUAGE under C
+        self.assertEqual(self.pick(), "en")
+
+    def test_install_choice_beats_the_locale(self) -> None:
+        self.assertEqual(self.pick("pt", LANG="es_CL.UTF-8"), "pt")
+        self.assertEqual(self.pick("", LANG="es_CL.UTF-8", saved="en_US.UTF-8"), "es")
+
+    def test_saved_locale_covers_runs_without_one(self) -> None:  # the expiry timer
+        with mock.patch.dict(grant.os.environ, {}, clear=True):
+            self.assertEqual(grant.language_from({"lang": "pt_BR.UTF-8"}), "pt")
+            self.assertEqual(grant.language_from({"language": "es", "lang": "pt_BR.UTF-8"}), "es")
+
+    def test_messages_follow_the_language(self) -> None:
+        for code, word in (("en", "rejected"), ("es", "rechazada"), ("pt", "recusado")):
+            with mock.patch.object(grant, "LANG_CODE", code):
+                self.assertIn(word, grant.t(
+                    "root-lease request rejected from the phone.",
+                    "Solicitud de root-lease rechazada desde el celular.",
+                    "Pedido de root-lease recusado pelo celular.",
+                ))
 
 if __name__ == "__main__":
     unittest.main()

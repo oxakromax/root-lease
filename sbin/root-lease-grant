@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Root-owned helper for temporary, RAM-only sudo leases approved with a PIN on this PC
-or, when a phone is linked, with a fingerprint on it through Countersign (`csign`).
+or, when a phone is linked, with a fingerprint on it through countersign (`csign`).
 Installed at /usr/local/sbin/root-lease-grant (0755 root:root).
 Reads target user configuration from /etc/root-lease/config.json (0644 root:root).
 """
@@ -41,7 +41,7 @@ PROMPT_BIN = "/usr/local/sbin/root-lease-prompt"
 GRANT_BIN = "/usr/local/sbin/root-lease-grant"
 PINENTRY_TIMEOUT = 300
 MAX_PROOF_BYTES = 64 * 1024
-# Countersign accepts requests valid for 30 s to 15 min.
+# countersign accepts requests valid for 30 s to 15 min.
 PHONE_MIN_SECONDS = 30
 PHONE_MAX_SECONDS = 900
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
@@ -54,20 +54,64 @@ MAX_LEASE_SECONDS = 8 * 3600  # 8 hours
 
 DURATION_RE = re.compile(r"^(\d+(s|sec|m|min|h|hr))+$", re.IGNORECASE)
 
+LANGS = ("en", "es", "pt")
+
+
+def pick_language(configured: object = "", env: dict | None = None, saved: str = "") -> str:
+    """
+    English, Spanish or Portuguese, like gettext would choose: the language set with
+    install.sh --lang; else LANGUAGE (ignored under the C locale); else the first of
+    LC_ALL, LC_MESSAGES and LANG that is set (or the locale saved at install); else English.
+    """
+    if configured in LANGS:
+        return str(configured)
+    env = os.environ if env is None else env
+    locale = next((env[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if env.get(k)), "") or saved
+    if locale and locale.split(".")[0] not in ("C", "POSIX"):
+        for item in env.get("LANGUAGE", "").split(":"):
+            if item[:2].lower() in LANGS:
+                return item[:2].lower()
+    code = locale[:2].lower()
+    return code if code in LANGS else "en"
+
+
+def language_from(cfg: dict | None = None) -> str:
+    cfg = cfg or {}
+    return pick_language(cfg.get("language"), saved=str(cfg.get("lang") or ""))
+
+
+LANG_CODE = language_from()
+
+
+def t(en: str, es: str, pt: str) -> str:
+    return {"es": es, "pt": pt}.get(LANG_CODE, en)
+
 
 def find_bin(name: str, required: bool = True) -> str | None:
     path = shutil.which(name, path=SAFE_PATH)
     if not path and required:
-        sys.exit(f"Error: no se encontró el binario del sistema '{name}'.")
+        sys.exit(t(
+            f"Error: system binary '{name}' not found.",
+            f"Error: no se encontró el binario del sistema '{name}'.",
+            f"Erro: o binário do sistema '{name}' não foi encontrado.",
+        ))
     return path
 
 
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
-        sys.exit("Error: falta /etc/root-lease/config.json. Ejecuta install.sh primero.")
+        sys.exit(t(
+            "Error: /etc/root-lease/config.json is missing. Run install.sh first.",
+            "Error: falta /etc/root-lease/config.json. Ejecuta install.sh primero.",
+            "Erro: falta /etc/root-lease/config.json. Execute install.sh primeiro.",
+        ))
     st = CONFIG_PATH.lstat()
     if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-        sys.exit("Error: permisos inseguros en /etc/root-lease/config.json.")
+        sys.exit(t(
+            "Error: unsafe permissions on /etc/root-lease/config.json.",
+            "Error: permisos inseguros en /etc/root-lease/config.json.",
+            "Erro: permissões inseguras em /etc/root-lease/config.json.",
+        ))
     data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     username = str(data["user"])
     pw = pwd.getpwnam(username)
@@ -77,13 +121,18 @@ def load_config() -> dict:
         "gid": pw.pw_gid,
         "home": pw.pw_dir,
         "lang": str(data.get("lang") or "C.UTF-8"),
+        "language": str(data.get("language") or ""),
         "timeout": int(data.get("timeout", PINENTRY_TIMEOUT)),
     }
 
 
 def ensure_root() -> None:
     if os.geteuid() != 0:
-        sys.exit("Error: root-lease-grant debe ejecutarse como root.")
+        sys.exit(t(
+            "Error: root-lease-grant must run as root.",
+            "Error: root-lease-grant debe ejecutarse como root.",
+            "Erro: root-lease-grant precisa ser executado como root.",
+        ))
 
 
 def ensure_tmpfs_run() -> None:
@@ -96,7 +145,11 @@ def ensure_tmpfs_run() -> None:
         check=True,
     )
     if res.stdout.strip() != "tmpfs":
-        sys.exit("Error: /run no es tmpfs; abortando por seguridad.")
+        sys.exit(t(
+            "Error: /run is not tmpfs; aborting for safety.",
+            "Error: /run no es tmpfs; abortando por seguridad.",
+            "Erro: /run não é tmpfs; abortando por segurança.",
+        ))
 
 
 def ensure_state_dir() -> None:
@@ -242,7 +295,7 @@ def describe_caller() -> str:
         pid = ppid
 
     if not chain:
-        return "sesión local"
+        return t("local session", "sesión local", "sessão local")
     return clean_label(" ← ".join(chain))
 
 
@@ -254,7 +307,11 @@ def clean_label(text: str, limit: int = 120) -> str:
 
 def validate_duration(raw: str) -> str:
     if not DURATION_RE.fullmatch(raw):
-        sys.exit(f"Duración inválida: '{raw}' (usa formatos como 15m, 30m, 1h, 2h, 1h30m)")
+        sys.exit(t(
+            f"Invalid duration: '{raw}' (use formats like 15m, 30m, 1h, 2h, 1h30m)",
+            f"Duración inválida: '{raw}' (usa formatos como 15m, 30m, 1h, 2h, 1h30m)",
+            f"Duração inválida: '{raw}' (use formatos como 15m, 30m, 1h, 2h, 1h30m)",
+        ))
     sa_bin = find_bin("systemd-analyze")
     assert sa_bin is not None
     res = subprocess.run(
@@ -264,17 +321,24 @@ def validate_duration(raw: str) -> str:
         check=False,
     )
     if res.returncode != 0:
-        sys.exit(f"Duración inválida: '{raw}'")
+        sys.exit(t(f"Invalid duration: '{raw}'", f"Duración inválida: '{raw}'", f"Duração inválida: '{raw}'"))
     m = re.search(r"^\s*[μu]s:\s*(\d+)\s*$", res.stdout, re.MULTILINE)
     if not m:
-        sys.exit(f"No se pudo interpretar la duración: '{raw}'")
+        sys.exit(t(
+            f"Could not parse the duration: '{raw}'",
+            f"No se pudo interpretar la duración: '{raw}'",
+            f"Não foi possível interpretar a duração: '{raw}'",
+        ))
     usec = int(m.group(1))
     min_us = MIN_LEASE_SECONDS * 1_000_000
     max_us = MAX_LEASE_SECONDS * 1_000_000
     if usec < min_us or usec > max_us:
-        sys.exit(
-            f"La duración debe estar entre {MIN_LEASE_SECONDS}s y {MAX_LEASE_SECONDS // 3600}h."
-        )
+        lo, hi = MIN_LEASE_SECONDS, MAX_LEASE_SECONDS // 3600
+        sys.exit(t(
+            f"The duration must be between {lo}s and {hi}h.",
+            f"La duración debe estar entre {lo}s y {hi}h.",
+            f"A duração deve estar entre {lo}s e {hi}h.",
+        ))
     return raw
 
 
@@ -301,13 +365,25 @@ def save_faillock(fails: int, locked_until: float) -> None:
 
 def verify_pin(candidate: str) -> bool:
     if not PIN_HASH_PATH.exists():
-        sys.exit("Error: PIN no configurado. Ejecuta 'root-lease set-pin'.")
+        sys.exit(t(
+            "Error: no PIN set. Run 'root-lease set-pin'.",
+            "Error: PIN no configurado. Ejecuta 'root-lease set-pin'.",
+            "Erro: PIN não configurado. Execute 'root-lease set-pin'.",
+        ))
     st = PIN_HASH_PATH.lstat()
     if st.st_uid != 0 or (st.st_mode & 0o077) != 0:
-        sys.exit("Error: permisos inseguros en /etc/root-lease/pin.hash.")
+        sys.exit(t(
+            "Error: unsafe permissions on /etc/root-lease/pin.hash.",
+            "Error: permisos inseguros en /etc/root-lease/pin.hash.",
+            "Erro: permissões inseguras em /etc/root-lease/pin.hash.",
+        ))
     data = json.loads(PIN_HASH_PATH.read_text())
     if data.get("alg") != "scrypt":
-        sys.exit("Error: formato de hash PIN no soportado.")
+        sys.exit(t(
+            "Error: unsupported PIN hash format.",
+            "Error: formato de hash PIN no soportado.",
+            "Erro: formato de hash do PIN não suportado.",
+        ))
     salt = bytes.fromhex(data["salt_hex"])
     expected = bytes.fromhex(data["hash_hex"])
     derived = hashlib.scrypt(
@@ -328,17 +404,27 @@ def load_phone() -> dict | None:
         return None
     st = PHONE_PATH.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-        sys.exit("Error: permisos inseguros en /etc/root-lease/phone.json.")
+        sys.exit(t(
+            "Error: unsafe permissions on /etc/root-lease/phone.json.",
+            "Error: permisos inseguros en /etc/root-lease/phone.json.",
+            "Erro: permissões inseguras em /etc/root-lease/phone.json.",
+        ))
     data = json.loads(PHONE_PATH.read_text(encoding="utf-8"))
-    phone = {"vb": str(data["vb"]), "mailbox": str(data["mailbox"]), "spki": unb64(data["spki"])}
-    if not os.path.isfile(phone["vb"]):
-        print(f"Aviso: no se encontró {phone['vb']}; solo se podrá aprobar con el PIN.", file=sys.stderr)
+    # "vb" is the key written before vistobueno was renamed countersign.
+    csign = str(data.get("csign") or data["vb"])
+    phone = {"csign": csign, "mailbox": str(data["mailbox"]), "spki": unb64(data["spki"])}
+    if not os.path.isfile(csign):
+        print(t(
+            f"Warning: {csign} not found; only the PIN can approve. Run 'root-lease link-phone'.",
+            f"Aviso: no se encontró {csign}; solo se podrá aprobar con el PIN. Ejecuta 'root-lease link-phone'.",
+            f"Aviso: {csign} não foi encontrado; só o PIN poderá aprovar. Execute 'root-lease link-phone'.",
+        ), file=sys.stderr)
         return None
     return phone
 
 
 def unb64(text: object) -> bytes:
-    """Strict base64url without padding, as used by the Countersign protocol."""
+    """Strict base64url without padding, as used by the countersign protocol."""
     if not isinstance(text, str) or not re.fullmatch(r"[A-Za-z0-9_-]*", text):
         raise ValueError("base64")
     raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -357,12 +443,12 @@ def strict_json(raw: bytes) -> dict:
     def no_duplicates(pairs: list[tuple[str, object]]) -> dict:
         out = dict(pairs)
         if len(out) != len(pairs):
-            raise ValueError("clave repetida")
+            raise ValueError("duplicate key")
         return out
 
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates)
     if not isinstance(data, dict):
-        raise ValueError("no es un objeto")
+        raise ValueError("not an object")
     return data
 
 
@@ -408,7 +494,7 @@ def verify_phone_proof(
     proof = strict_json(raw)
     response = proof["response"]
     if response["alg"] != "ES256":  # ES256A (no fingerprint) and HS256 never grant root
-        raise ValueError("algoritmo")
+        raise ValueError("algorithm")
     request_bytes = unb64(proof["request"])
     body_bytes = unb64(response["body"])
     request = strict_json(request_bytes)
@@ -417,12 +503,13 @@ def verify_phone_proof(
         raise ValueError("id")
 
     mailbox = phone["mailbox"].encode()
+    # The protocol keeps the "vistobueno/v1/" prefix from the project's former name.
     request_hash = hashlib.sha256(
         lp(b"vistobueno/v1/request", mailbox, rid.encode(), request_bytes)
     ).digest()
     message = lp(b"vistobueno/v1/response", mailbox, rid.encode(), request_hash, body_bytes)
     if not verify_es256(phone["spki"], message, unb64(response["sig"]), workdir):
-        raise ValueError("firma")
+        raise ValueError("signature")
 
     body = strict_json(body_bytes)
     if (
@@ -431,14 +518,14 @@ def verify_phone_proof(
         or body["v"] != request["v"]
         or unb64(body["requestHash"]) != request_hash
     ):
-        raise ValueError("respuesta")
+        raise ValueError("response")
     if request["reason"] != reason or request["command"] != command or request["inputs"] != []:
-        raise ValueError("contenido")
+        raise ValueError("content")
     created, expires = request["createdAt"], request["expiresAt"]
     if type(created) is not int or type(expires) is not int:
-        raise ValueError("fechas")
+        raise ValueError("dates")
     if not (not_before <= created <= now < expires <= created + PHONE_MAX_SECONDS):
-        raise ValueError("fechas")
+        raise ValueError("dates")
     return rid
 
 
@@ -447,7 +534,11 @@ class PhoneApproval:
 
     def __init__(self, cfg: dict, phone: dict, duration: str, caller: str) -> None:
         self.phone = phone
-        self.reason = f"Dar acceso root (sudo sin contraseña) por {duration}. Lo pide: {caller}"
+        self.reason = t(
+            f"Grant root access (passwordless sudo) for {duration}. Requested by: {caller}",
+            f"Dar acceso root (sudo sin contraseña) por {duration}. Lo pide: {caller}",
+            f"Dar acesso root (sudo sem senha) por {duration}. Pedido por: {caller}",
+        )
         self.command = [GRANT_BIN, "grant", duration]
         self.decision: str | None = None  # "approved" | "denied"; None = no decision
         self._lock = threading.Lock()
@@ -457,7 +548,7 @@ class PhoneApproval:
         # csign only carries messages. It runs as the user, never as root.
         self._proc = subprocess.Popen(
             [
-                phone["vb"], "aprobar", "--comprobante",
+                phone["csign"], "aprobar", "--comprobante",
                 "--vence", f"{valid}s",
                 "--motivo", self.reason,
                 "--", *self.command,
@@ -480,7 +571,7 @@ class PhoneApproval:
             raw = self._proc.stdout.read(MAX_PROOF_BYTES + 1)
             if len(raw) > MAX_PROOF_BYTES:
                 self._proc.kill()
-                raise ValueError("tamaño")
+                raise ValueError("size")
             code = self._proc.wait()
             if code == 0:
                 last_id = PHONE_LAST_FILE.read_text() if PHONE_LAST_FILE.exists() else ""
@@ -492,11 +583,14 @@ class PhoneApproval:
             elif code == 120:
                 decision = "denied"
         except Exception:
-            print(
+            print(t(
+                "Warning: the phone's answer failed verification and was ignored. "
+                "If you paired it again, run 'root-lease link-phone'.",
                 "Aviso: la respuesta del celular no pasó la verificación y se ignoró. "
                 "Si lo emparejaste de nuevo, ejecuta 'root-lease link-phone'.",
-                file=sys.stderr,
-            )
+                "Aviso: a resposta do celular não passou na verificação e foi ignorada. "
+                "Se você o pareou de novo, execute 'root-lease link-phone'.",
+            ), file=sys.stderr)
         if decision:
             with self._lock:
                 self.decision = decision
@@ -548,6 +642,7 @@ def prompt_pin_gui(
     phone: PhoneApproval | None = None,
 ) -> tuple[str, str | None]:
     env = user_gui_env(cfg)
+    env["ROOT_LEASE_LANG"] = LANG_CODE  # read by the dialog; an older dialog ignores it
     timeout_sec = cfg["timeout"]
 
     # Prefer the modern custom GTK4/PyQt6 prompt if installed
@@ -600,7 +695,11 @@ def prompt_pin_gui(
     # Fallback to pinentry
     pinentry_bin = find_pinentry_fallback()
     if not pinentry_bin:
-        sys.exit("Error: no se encontró ningún diálogo gráfico (root-lease-prompt ni pinentry).")
+        sys.exit(t(
+            "Error: no graphical dialog found (neither root-lease-prompt nor pinentry).",
+            "Error: no se encontró ningún diálogo gráfico (root-lease-prompt ni pinentry).",
+            "Erro: nenhum diálogo gráfico encontrado (nem root-lease-prompt nem pinentry).",
+        ))
 
     proc = subprocess.Popen(
         [pinentry_bin],
@@ -641,19 +740,35 @@ def prompt_pin_gui(
         if status != "ok":
             return ("err", None)
 
-        desc = (
+        desc = t(
+            "Temporary root access request (root-lease)\n\n"
+            f"Duration: {duration}\n"
+            f"Requested by: {caller}\n\n"
+            "It lives only in RAM (/run/root-lease) and disappears when it expires or the PC shuts down.",
             "Solicitud de acceso root temporal (root-lease)\n\n"
             f"Duración: {duration}\n"
             f"Solicitado por: {caller}\n\n"
-            "Solo vive en RAM (/run/root-lease) y desaparece al vencer o apagar el PC."
+            "Solo vive en RAM (/run/root-lease) y desaparece al vencer o apagar el PC.",
+            "Pedido de acesso root temporário (root-lease)\n\n"
+            f"Duração: {duration}\n"
+            f"Pedido por: {caller}\n\n"
+            "Fica só na RAM (/run/root-lease) e some quando vence ou quando o PC é desligado.",
         )
         if phone:
-            desc += "\n\nTambién puedes aprobarlo con tu huella en el celular."
-        send_cmd("SETTITLE " + assuan_escape("Acceso root temporal (root-lease)"))
+            desc += "\n\n" + t(
+                "You can also approve it with your fingerprint on your phone.",
+                "También puedes aprobarlo con tu huella en el celular.",
+                "Você também pode aprovar com a sua digital no celular.",
+            )
+        send_cmd("SETTITLE " + assuan_escape(t(
+            "Temporary root access (root-lease)",
+            "Acceso root temporal (root-lease)",
+            "Acesso root temporário (root-lease)",
+        )))
         send_cmd("SETDESC " + assuan_escape(desc))
         send_cmd("SETPROMPT " + assuan_escape("PIN:"))
-        send_cmd("SETOK " + assuan_escape("Aprobar"))
-        send_cmd("SETCANCEL " + assuan_escape("Cancelar"))
+        send_cmd("SETOK " + assuan_escape(t("Approve", "Aprobar", "Aprovar")))
+        send_cmd("SETCANCEL " + assuan_escape(t("Cancel", "Cancelar", "Cancelar")))
         send_cmd(f"SETTIMEOUT {timeout_sec}")
         if error_msg:
             send_cmd("SETERROR " + assuan_escape(error_msg))
@@ -713,7 +828,8 @@ def get_expiry_info() -> str:
             break
         left_parts.append(tok)
     if left_parts:
-        return f"{next_time} (quedan {' '.join(left_parts)})"
+        left = " ".join(left_parts)
+        return f"{next_time} ({t(f'{left} left', f'quedan {left}', f'faltam {left}')})"
     return next_time
 
 
@@ -776,10 +892,26 @@ def activate_lease(cfg: dict, duration: str) -> None:
         raise
 
     expiry = get_expiry_info()
-    msg = f"Expira: {expiry}" if expiry else f"Expira en {duration}"
-    notify_user(cfg, "security-medium", f"root-lease activo ({duration})", f"{msg}. Revoca con: root-lease off")
-    print(f"root-lease activo por {duration} ({msg}).")
-    print("Solo vive en RAM (/run/root-lease): se borra al expirar o si apagas/reinicias el PC.")
+    if expiry:
+        msg = t(f"Expires: {expiry}", f"Expira: {expiry}", f"Expira: {expiry}")
+    else:
+        msg = t(f"Expires in {duration}", f"Expira en {duration}", f"Expira em {duration}")
+    notify_user(
+        cfg,
+        "security-medium",
+        t(f"root-lease active ({duration})", f"root-lease activo ({duration})", f"root-lease ativo ({duration})"),
+        t(f"{msg}. Revoke with: root-lease off", f"{msg}. Revoca con: root-lease off", f"{msg}. Revogue com: root-lease off"),
+    )
+    print(t(
+        f"root-lease active for {duration} ({msg}).",
+        f"root-lease activo por {duration} ({msg}).",
+        f"root-lease ativo por {duration} ({msg}).",
+    ))
+    print(t(
+        "It lives only in RAM (/run/root-lease): it is deleted when it expires or if you shut down/reboot the PC.",
+        "Solo vive en RAM (/run/root-lease): se borra al expirar o si apagas/reinicias el PC.",
+        "Fica só na RAM (/run/root-lease): é apagado quando vence ou se você desligar/reiniciar o PC.",
+    ))
 
 
 def cmd_grant(cfg: dict, raw_duration: str) -> None:
@@ -792,14 +924,22 @@ def cmd_grant(cfg: dict, raw_duration: str) -> None:
         try:
             fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            sys.exit("Ya hay una solicitud de root-lease abierta en pantalla.")
+            sys.exit(t(
+                "A root-lease request is already open on screen.",
+                "Ya hay una solicitud de root-lease abierta en pantalla.",
+                "Já há um pedido de root-lease aberto na tela.",
+            ))
 
         state = load_faillock()
         now = time.time()
         if now < state["locked_until"]:
             rem_min = max(1, int((state["locked_until"] - now + 59) // 60))
-            msg = f"PIN bloqueado por {rem_min} min (demasiados fallos). Usa 'root-lease unlock' con tu contraseña de usuario."
-            notify_user(cfg, "security-low", "root-lease bloqueado", msg)
+            msg = t(
+                f"PIN locked for {rem_min} min (too many failures). Use 'root-lease unlock' with your user password.",
+                f"PIN bloqueado por {rem_min} min (demasiados fallos). Usa 'root-lease unlock' con tu contraseña de usuario.",
+                f"PIN bloqueado por {rem_min} min (falhas demais). Use 'root-lease unlock' com a sua senha de usuário.",
+            )
+            notify_user(cfg, "security-low", t("root-lease locked", "root-lease bloqueado", "root-lease bloqueado"), msg)
             sys.exit(msg)
 
         if state["locked_until"] > 0 and now >= state["locked_until"]:
@@ -809,13 +949,21 @@ def cmd_grant(cfg: dict, raw_duration: str) -> None:
         linked = load_phone()
         gui = has_gui(cfg)
         if not gui and linked is None:
-            sys.exit("Error: no hay sesión gráfica activa para mostrar el diálogo de PIN.")
+            sys.exit(t(
+                "Error: no active graphical session to show the PIN dialog.",
+                "Error: no hay sesión gráfica activa para mostrar el diálogo de PIN.",
+                "Erro: não há sessão gráfica ativa para mostrar o diálogo do PIN.",
+            ))
         phone: PhoneApproval | None = None
         if linked:
             try:
                 phone = PhoneApproval(cfg, linked, duration, caller)
             except OSError:
-                print("Aviso: no se pudo ejecutar csign; solo se podrá aprobar con el PIN.", file=sys.stderr)
+                print(t(
+                    "Warning: could not run csign; only the PIN can approve.",
+                    "Aviso: no se pudo ejecutar csign; solo se podrá aprobar con el PIN.",
+                    "Aviso: não foi possível executar o csign; só o PIN poderá aprovar.",
+                ), file=sys.stderr)
         try:
             approve_and_activate(cfg, duration, caller, state, gui, phone)
         finally:
@@ -838,15 +986,27 @@ def approve_and_activate(
             status = "no-gui"
 
         if phone and phone.decision == "approved":
-            print("Aprobado desde el celular.")
+            print(t("Approved from the phone.", "Aprobado desde el celular.", "Aprovado pelo celular."))
             activate_lease(cfg, duration)
             return
         if phone and phone.decision == "denied":
-            sys.exit("Solicitud de root-lease rechazada desde el celular.")
+            sys.exit(t(
+                "root-lease request rejected from the phone.",
+                "Solicitud de root-lease rechazada desde el celular.",
+                "Pedido de root-lease recusado pelo celular.",
+            ))
         if status == "no-gui":
-            sys.exit("Error: no hay sesión gráfica para el PIN y el celular no aprobó la solicitud.")
+            sys.exit(t(
+                "Error: no graphical session for the PIN and the phone did not approve the request.",
+                "Error: no hay sesión gráfica para el PIN y el celular no aprobó la solicitud.",
+                "Erro: não há sessão gráfica para o PIN e o celular não aprovou o pedido.",
+            ))
         if status != "ok" or pin is None:
-            sys.exit("Solicitud de root-lease cancelada por el usuario.")
+            sys.exit(t(
+                "root-lease request cancelled by the user.",
+                "Solicitud de root-lease cancelada por el usuario.",
+                "Pedido de root-lease cancelado pelo usuário.",
+            ))
 
         if pin != "" and verify_pin(pin):
             save_faillock(0, 0.0)
@@ -859,11 +1019,27 @@ def approve_and_activate(
         if remaining <= 0:
             locked_until = time.time() + LOCKOUT_SECONDS
             save_faillock(state["fails"], locked_until)
-            msg = f"PIN incorrecto {MAX_FAILS} veces. Bloqueado por {LOCKOUT_SECONDS // 60} min."
-            notify_user(cfg, "security-low", "root-lease bloqueado", msg)
+            mins = LOCKOUT_SECONDS // 60
+            msg = t(
+                f"Wrong PIN {MAX_FAILS} times. Locked for {mins} min.",
+                f"PIN incorrecto {MAX_FAILS} veces. Bloqueado por {mins} min.",
+                f"PIN incorreto {MAX_FAILS} vezes. Bloqueado por {mins} min.",
+            )
+            notify_user(cfg, "security-low", t("root-lease locked", "root-lease bloqueado", "root-lease bloqueado"), msg)
             sys.exit(msg)
         save_faillock(state["fails"], 0.0)
-        error_msg = f"PIN incorrecto (quedan {remaining} intento{'s' if remaining != 1 else ''})."
+        if remaining == 1:
+            error_msg = t(
+                "Wrong PIN (1 attempt left).",
+                "PIN incorrecto (queda 1 intento).",
+                "PIN incorreto (resta 1 tentativa).",
+            )
+        else:
+            error_msg = t(
+                f"Wrong PIN ({remaining} attempts left).",
+                f"PIN incorrecto (quedan {remaining} intentos).",
+                f"PIN incorreto (restam {remaining} tentativas).",
+            )
 
 
 def cmd_revoke(cfg: dict, expired: bool = False) -> None:
@@ -883,11 +1059,12 @@ def cmd_revoke(cfg: dict, expired: bool = False) -> None:
             check=False,
         )
     LEASE_FILE.unlink(missing_ok=True)
+    again = t("sudo asks for a password again.", "sudo volvió a pedir contraseña.", "o sudo voltou a pedir senha.")
     if expired:
-        notify_user(cfg, "security-high", "root-lease expiró", "sudo volvió a pedir contraseña.")
+        notify_user(cfg, "security-high", t("root-lease expired", "root-lease expiró", "root-lease expirou"), again)
     else:
-        notify_user(cfg, "security-high", "root-lease revocado", "sudo volvió a pedir contraseña.")
-        print("root-lease revocado: sudo volvió a pedir contraseña.")
+        notify_user(cfg, "security-high", t("root-lease revoked", "root-lease revocado", "root-lease revogado"), again)
+        print(t("root-lease revoked: ", "root-lease revocado: ", "root-lease revogado: ") + again)
 
 
 def exit_on_signal(signum: int, _frame: object) -> None:
@@ -895,13 +1072,19 @@ def exit_on_signal(signum: int, _frame: object) -> None:
 
 
 def main() -> None:
+    global LANG_CODE
     ensure_root()
     # Exit through `finally`, so an interrupted request also leaves the phone and the screen.
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, exit_on_signal)
     cfg = load_config()
+    LANG_CODE = language_from(cfg)
     if len(sys.argv) < 2:
-        sys.exit("Uso interno: root-lease-grant <grant <duración> | revoke | expire>")
+        sys.exit(t(
+            "Internal usage: root-lease-grant <grant <duration> | revoke | expire>",
+            "Uso interno: root-lease-grant <grant <duración> | revoke | expire>",
+            "Uso interno: root-lease-grant <grant <duração> | revoke | expire>",
+        ))
 
     action = sys.argv[1]
     if action == "grant" and len(sys.argv) == 3:
@@ -911,7 +1094,7 @@ def main() -> None:
     elif action == "expire" and len(sys.argv) == 2:
         cmd_revoke(cfg, expired=True)
     else:
-        sys.exit("Argumentos inválidos.")
+        sys.exit(t("Invalid arguments.", "Argumentos inválidos.", "Argumentos inválidos."))
 
 
 if __name__ == "__main__":

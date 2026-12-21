@@ -7,6 +7,7 @@ Outputs the entered PIN to stdout and exits 0 on approval; exits 1 on cancel/tim
 """
 
 import argparse
+import os
 import sys
 
 import gi
@@ -66,9 +67,40 @@ window.root-lease-win {
 """
 
 
+LANGS = ("en", "es", "pt")
+LANG_CODE = "en"
+
+
+def pick_language(configured: object = "", env: dict | None = None, saved: str = "") -> str:
+    """
+    English, Spanish or Portuguese, like gettext would choose: the language set with
+    install.sh --lang; else LANGUAGE (ignored under the C locale); else the first of
+    LC_ALL, LC_MESSAGES and LANG that is set (or the locale saved at install); else English.
+    """
+    if configured in LANGS:
+        return str(configured)
+    env = os.environ if env is None else env
+    locale = next((env[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if env.get(k)), "") or saved
+    if locale and locale.split(".")[0] not in ("C", "POSIX"):
+        for item in env.get("LANGUAGE", "").split(":"):
+            if item[:2].lower() in LANGS:
+                return item[:2].lower()
+    code = locale[:2].lower()
+    return code if code in LANGS else "en"
+
+
+def t(en: str, es: str, pt: str) -> str:
+    return {"es": es, "pt": pt}.get(LANG_CODE, en)
+
+
 def fmt_mmss(sec: int) -> str:
     m, s = divmod(max(0, sec), 60)
     return f"{m}:{s:02d}"
+
+
+def closes_in(sec: int) -> str:
+    left = fmt_mmss(sec)
+    return t(f"Closes in {left}", f"Cierra en {left}", f"Fecha em {left}")
 
 
 class RootLeaseApp(Adw.Application):
@@ -104,7 +136,7 @@ class RootLeaseApp(Adw.Application):
             )
 
         win = Adw.ApplicationWindow(application=self)
-        win.set_title("Acceso root temporal")
+        win.set_title(t("Temporary root access", "Acceso root temporal", "Acesso root temporário"))
         win.set_default_size(430, -1)
         win.set_resizable(False)
         win.add_css_class("root-lease-win")
@@ -144,11 +176,15 @@ class RootLeaseApp(Adw.Application):
         badge.append(icon)
         hero.append(badge)
 
-        title = Gtk.Label(label="Acceso root temporal")
+        title = Gtk.Label(label=t("Temporary root access", "Acceso root temporal", "Acesso root temporário"))
         title.add_css_class("title-2")
         hero.append(title)
 
-        subtitle = Gtk.Label(label="Solo en RAM (/run/root-lease) · se borra al vencer o apagar")
+        subtitle = Gtk.Label(label=t(
+            "RAM only (/run/root-lease) · deleted when it expires or the PC shuts down",
+            "Solo en RAM (/run/root-lease) · se borra al vencer o apagar",
+            "Só na RAM (/run/root-lease) · apagado ao vencer ou desligar",
+        ))
         subtitle.add_css_class("dim-label")
         subtitle.add_css_class("caption")
         subtitle.set_wrap(True)
@@ -159,14 +195,14 @@ class RootLeaseApp(Adw.Application):
 
         meta_group = Adw.PreferencesGroup()
 
-        dur_row = Adw.ActionRow(title="Duración")
+        dur_row = Adw.ActionRow(title=t("Duration", "Duración", "Duração"))
         dur_pill = Gtk.Label(label=self.duration)
         dur_pill.add_css_class("duration-pill")
         dur_pill.set_valign(Gtk.Align.CENTER)
         dur_row.add_suffix(dur_pill)
         meta_group.add(dur_row)
 
-        caller_row = Adw.ActionRow(title="Solicitado por")
+        caller_row = Adw.ActionRow(title=t("Requested by", "Solicitado por", "Pedido por"))
         caller_lbl = Gtk.Label(label=self.caller)
         caller_lbl.add_css_class("caller-label")
         caller_lbl.set_valign(Gtk.Align.CENTER)
@@ -181,7 +217,7 @@ class RootLeaseApp(Adw.Application):
         pin_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         pin_group = Adw.PreferencesGroup()
 
-        pin_row = Adw.PasswordEntryRow(title="PIN de aprobación")
+        pin_row = Adw.PasswordEntryRow(title=t("Approval PIN", "PIN de aprobación", "PIN de aprovação"))
         pin_row.connect("changed", self._on_pin_changed)
         pin_row.connect("entry-activated", self._on_approve)
         self.pin_row = pin_row
@@ -189,7 +225,11 @@ class RootLeaseApp(Adw.Application):
         pin_box.append(pin_group)
 
         if self.phone:
-            phone_lbl = Gtk.Label(label="También puedes aprobarlo con tu huella en el celular.", xalign=0.0)
+            phone_lbl = Gtk.Label(label=t(
+                "You can also approve it with your fingerprint on your phone.",
+                "También puedes aprobarlo con tu huella en el celular.",
+                "Você também pode aprovar com a sua digital no celular.",
+            ), xalign=0.0)
             phone_lbl.add_css_class("dim-label")
             phone_lbl.add_css_class("caption")
             phone_lbl.set_wrap(True)
@@ -206,7 +246,7 @@ class RootLeaseApp(Adw.Application):
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         footer.set_margin_top(4)
 
-        timer_lbl = Gtk.Label(label=f"Cierra en {fmt_mmss(self.remaining)}")
+        timer_lbl = Gtk.Label(label=closes_in(self.remaining))
         timer_lbl.add_css_class("dim-label")
         timer_lbl.add_css_class("timer-label")
         timer_lbl.set_valign(Gtk.Align.CENTER)
@@ -217,12 +257,12 @@ class RootLeaseApp(Adw.Application):
         spacer.set_hexpand(True)
         footer.append(spacer)
 
-        cancel_btn = Gtk.Button(label="Cancelar")
+        cancel_btn = Gtk.Button(label=t("Cancel", "Cancelar", "Cancelar"))
         cancel_btn.add_css_class("pill")
         cancel_btn.connect("clicked", self._on_cancel)
         footer.append(cancel_btn)
 
-        ok_btn = Gtk.Button(label="Aprobar")
+        ok_btn = Gtk.Button(label=t("Approve", "Aprobar", "Aprovar"))
         ok_btn.add_css_class("suggested-action")
         ok_btn.add_css_class("pill")
         ok_btn.set_sensitive(False)
@@ -274,7 +314,7 @@ class RootLeaseApp(Adw.Application):
             self._close()
             return False
         if self.timer_lbl is not None:
-            self.timer_lbl.set_label(f"Cierra en {fmt_mmss(self.remaining)}")
+            self.timer_lbl.set_label(closes_in(self.remaining))
         return True
 
     def _close(self) -> None:
@@ -288,11 +328,15 @@ class RootLeaseApp(Adw.Application):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--duration", required=True)
-    parser.add_argument("--caller", default="sesión local")
+    parser.add_argument("--caller", default="")
     parser.add_argument("--error", default=None)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--phone", action="store_true")
+    parser.add_argument("--lang", default=None)
     args = parser.parse_args()
+    global LANG_CODE
+    LANG_CODE = pick_language(args.lang or os.environ.get("ROOT_LEASE_LANG"))
+    args.caller = args.caller or t("local session", "sesión local", "sessão local")
 
     app = RootLeaseApp(
         duration=args.duration,

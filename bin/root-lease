@@ -9,9 +9,45 @@ GRANT_HELPER="/usr/local/sbin/root-lease-grant"
 SETPIN_HELPER="/usr/local/sbin/root-lease-set-pin"
 LINK_HELPER="/usr/local/sbin/root-lease-link-phone"
 DEFAULT_DURATION="30m"
+# install.sh --lang writes the chosen language here; empty means "follow the locale".
+CONFIGURED_LANG=""
+
+# English, Spanish or Portuguese, like gettext would choose: the language set with
+# install.sh --lang; else LANGUAGE (ignored under the C locale); else the first of
+# LC_ALL, LC_MESSAGES and LANG that is set; else English.
+pick_lang() {
+  local configured="$1" locale="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" rest item
+  case "$configured" in en|es|pt) echo "$configured"; return ;; esac
+  case "${locale%%.*}" in
+    ""|C|POSIX) ;;
+    *)
+      rest="${LANGUAGE:-}"
+      while [ -n "$rest" ]; do
+        item="${rest%%:*}"
+        item="${item:0:2}"
+        case "${item,,}" in en|es|pt) echo "${item,,}"; return ;; esac
+        [ "$rest" = "${rest#*:}" ] && break
+        rest="${rest#*:}"
+      done
+      ;;
+  esac
+  locale="${locale:0:2}"
+  case "${locale,,}" in es|pt) echo "${locale,,}" ;; *) echo en ;; esac
+}
+RL_LANG="$(pick_lang "$CONFIGURED_LANG")"
+
+# t "English" "Español" "Português"
+t() {
+  case "$RL_LANG" in
+    es) printf '%s' "$2" ;;
+    pt) printf '%s' "$3" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 usage() {
-  cat <<'EOF'
+  case "$RL_LANG" in
+    es) cat <<'EOF'
 Uso:
   root-lease [duración]   Abre el diálogo gráfico (PIN) y habilita sudo sin
                           contraseña por un tiempo finito en RAM (default: 30m).
@@ -24,11 +60,51 @@ Uso:
                           con Countersign (csign). Requiere sudo real.
   root-lease unlink-phone Vuelve a permitir solo el PIN (requiere sudo real).
   root-lease -h|--help    Muestra esta ayuda.
+
+Idioma: el elegido con ./install.sh --lang o, si no, el de tu locale.
 EOF
+      ;;
+    pt) cat <<'EOF'
+Uso:
+  root-lease [duração]    Abre o diálogo gráfico (PIN) e libera sudo sem senha
+                          por um tempo limitado, só na RAM (padrão: 30m).
+                          Exemplos: root-lease 15m | root-lease 30m | root-lease 1h
+  root-lease status       Mostra se há um lease ativo e quanto tempo falta.
+  root-lease off          Revoga o acesso imediatamente.
+  root-lease set-pin      Troca o PIN (pede a sua senha real do sudo).
+  root-lease unlock       Remove o bloqueio após 3 PINs errados (pede sudo real).
+  root-lease link-phone   Permite aprovar também com a digital no celular pareado
+                          com o Countersign (csign). Pede sudo real.
+  root-lease unlink-phone Volta a aceitar só o PIN (pede sudo real).
+  root-lease -h|--help    Mostra esta ajuda.
+
+Idioma: o escolhido com ./install.sh --lang ou, senão, o do seu locale.
+EOF
+      ;;
+    *) cat <<'EOF'
+Usage:
+  root-lease [duration]   Opens the graphical PIN dialog and enables passwordless
+                          sudo for a limited time, in RAM only (default: 30m).
+                          Examples: root-lease 15m | root-lease 30m | root-lease 1h
+  root-lease status       Shows whether a lease is active and how long is left.
+  root-lease off          Revokes access immediately.
+  root-lease set-pin      Changes the PIN (asks for your real sudo password).
+  root-lease unlock       Clears the lockout after 3 wrong PINs (asks for real sudo).
+  root-lease link-phone   Also allows approving with your fingerprint on the phone
+                          paired with Countersign (csign). Asks for real sudo.
+  root-lease unlink-phone Goes back to the PIN only (asks for real sudo).
+  root-lease -h|--help    Shows this help.
+
+Language: the one chosen with ./install.sh --lang, else your locale's.
+EOF
+      ;;
+  esac
 }
 
 get_expiry_info() {
-  systemctl list-timers --no-legend --no-pager --full "${UNIT_NAME}.timer" 2>/dev/null | awk '{
+  local left_word
+  left_word="$(t "left" "quedan" "faltam")"
+  systemctl list-timers --no-legend --no-pager --full "${UNIT_NAME}.timer" 2>/dev/null | awk -v lang="$RL_LANG" -v word="$left_word" '{
     next_time = $2 " " $3 " " $4
     left = ""
     for (i = 5; i <= NF; i++) {
@@ -36,8 +112,9 @@ get_expiry_info() {
       left = (left ? left " " : "") $i
     }
     if (next_time != "") {
-      if (left != "") printf "%s (quedan %s)\n", next_time, left
-      else printf "%s\n", next_time
+      if (left == "") printf "%s\n", next_time
+      else if (lang == "en") printf "%s (%s %s)\n", next_time, left, word
+      else printf "%s (%s %s)\n", next_time, word, left
     }
   }'
 }
@@ -47,13 +124,13 @@ cmd_status() {
     local expiry
     expiry="$(get_expiry_info || true)"
     if [ -n "$expiry" ]; then
-      echo "root-lease: ACTIVO — expira ${expiry}"
+      echo "root-lease: $(t "ACTIVE — expires" "ACTIVO — expira" "ATIVO — expira") ${expiry}"
     else
-      echo "root-lease: ACTIVO"
+      echo "root-lease: $(t "ACTIVE" "ACTIVO" "ATIVO")"
     fi
     return 0
   else
-    echo "root-lease: inactivo (sudo requiere contraseña)"
+    echo "root-lease: $(t "inactive (sudo asks for a password)" "inactivo (sudo requiere contraseña)" "inativo (o sudo pede senha)")"
     return 1
   fi
 }
@@ -85,7 +162,8 @@ main() {
       ;;
     *)
       if [ "$#" -gt 1 ]; then
-        echo "Demasiados argumentos." >&2
+        t "Too many arguments." "Demasiados argumentos." "Argumentos demais." >&2
+        echo >&2
         usage >&2
         exit 2
       fi
